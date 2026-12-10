@@ -5,16 +5,20 @@
   "patches": [
     {
       "file": "0001-ggml-ggml-tesla-backend-for-compute-capability-1.x-N.patch",
-      "sha256": "9f73200e4dcef45db7836019d43ec469ccb6e148f540a074e20f3e516bb368b5"
+      "sha256": "224398b83b5dbfcd8901ceab79c236b1e7170576eb26b1267d596724894f0bdd"
     },
     {
       "file": "0002-tests-flash-attention-head-size-32-cases-for-test-ba.patch",
-      "sha256": "7a98fe2220466a3ca37f4fb3a095acdf9f6fdf8afe90d5782970d5112f23d40a"
+      "sha256": "2fdc9ba609ba47f4c04e4743b7d885511821187a22be93ab91576886fe6ed6da"
     },
     {
       "file": "0003-common-FunctionGemma-tool-call-parser.patch",
-      "sha256": "ba0514fa802be7b54d6d148640eb8806f6414808976580a719a50a90dff4ec85"
+      "sha256": "1812e3db9e7decd68f195c1cdb6b947ce2b39cd26ec808989a67eba9e5fa48b0"
+    },
+    {
+      "file": "0004-ggml-tesla-K-quant-prompt-GEMMs-dequantize-each-weig.patch",
+      "sha256": "494ee5b17581ed6417c6b1fee4140c8f6b73a2346e29378132b94eaf21033905"
     }
   ],
-  "tree": "7d864a58c43e508b8ca25e9c180f48a824a24e14"
+  "tree": "e8691b08c16335f8e0d5e12f36cb89bcbeec4ca6"
 }
