@@ -7,6 +7,8 @@ from two sources, both under the MIT license reproduced below:
 
 Not included: no NVIDIA software (driver, CUDA toolkit or any binary) and no model weights. The backend needs the
 NVIDIA 340-series Linux driver and the CUDA 6.5 toolkit, which you obtain from NVIDIA under NVIDIA's own licenses.
+`driver/` applies patches that it fetches from their authors (AUR nvidia-340xx; nvidia-340xx-utils); they are
+not included here and remain their authors' work.
 scripts/setup-cuda65.sh only installs a toolkit file you supply.
 
 MIT License

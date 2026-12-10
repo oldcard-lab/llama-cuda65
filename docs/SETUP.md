@@ -6,8 +6,8 @@ The backend needs a compute-capability 1.0/1.1 NVIDIA GPU (tested: GeForce 9600 
 Linux driver, the last one that supports these GPUs. It talks to the driver through `libcuda.so.1` (the driver API)
 and loads PTX at run time, so the CUDA runtime is not needed at run time.
 
-- The 340 driver builds unmodified against older kernels; for newer kernels the driver needs patches, which are not
-  part of this repository (they modify NVIDIA's source).
+- The 340 driver builds unmodified only against older kernels. For a current kernel, `driver/` rebuilds it from
+  NVIDIA's own package (you download it) plus pinned community patches and our edits; see `driver/README.md`.
 - Point the loader at the driver's libraries if they are not in the default path, and allow the driver's executable
   stack on current glibc:
 

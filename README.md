@@ -27,8 +27,8 @@ products on the CPU. 512 MB holds 0.5B-class models whole and 1-1.7B models part
 
 ## Build
 
-1. A Linux system where the NVIDIA 340.108 driver loads. It builds unmodified only against older kernels; newer
-   kernels need patches to the driver, which this repository does not include.
+1. A Linux system where the NVIDIA 340.108 driver loads. It builds unmodified only against older kernels; [driver/](driver/README.md)
+   rebuilds it for a current kernel from NVIDIA's own package (tested on kernel 7.0).
 2. The CUDA 6.5 toolkit in an Ubuntu 14.04 chroot: [scripts/setup-cuda65.sh](scripts/setup-cuda65.sh) (you download
    NVIDIA's runfile yourself).
 3. `scripts/build.sh` clones llama.cpp v1.0.0, applies [patches/](patches/), checks the resulting tree against
@@ -45,6 +45,7 @@ products on the CPU. 512 MB holds 0.5B-class models whole and 1-1.7B models part
 | `docs/RESULTS.md` | measurements and what each change gained |
 | `docs/USAGE.md` | flags per workload, environment switches |
 | `docs/SETUP.md` | driver, toolkit and build |
+| `driver/` | rebuild the NVIDIA 340.108 kernel module for a current kernel (no NVIDIA files included) |
 | `scripts/` | toolkit setup, build, series check |
 
 ## License
