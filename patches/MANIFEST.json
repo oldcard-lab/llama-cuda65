@@ -1,0 +1,20 @@
+{
+  "upstream": "https://github.com/ggml-org/llama.cpp.git",
+  "base_tag": "v1.0.0",
+  "base_commit": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
+  "patches": [
+    {
+      "file": "0001-ggml-ggml-tesla-backend-for-compute-capability-1.x-N.patch",
+      "sha256": "9f73200e4dcef45db7836019d43ec469ccb6e148f540a074e20f3e516bb368b5"
+    },
+    {
+      "file": "0002-tests-flash-attention-head-size-32-cases-for-test-ba.patch",
+      "sha256": "7a98fe2220466a3ca37f4fb3a095acdf9f6fdf8afe90d5782970d5112f23d40a"
+    },
+    {
+      "file": "0003-common-FunctionGemma-tool-call-parser.patch",
+      "sha256": "ba0514fa802be7b54d6d148640eb8806f6414808976580a719a50a90dff4ec85"
+    }
+  ],
+  "tree": "7d864a58c43e508b8ca25e9c180f48a824a24e14"
+}

@@ -1,0 +1,3 @@
+* text=auto eol=lf
+# Patch files are hashed in patches/MANIFEST.json: keep their bytes exactly as generated.
+*.patch -text

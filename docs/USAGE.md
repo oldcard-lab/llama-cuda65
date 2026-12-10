@@ -1,0 +1,101 @@
+# Using the 9600 GT backend
+
+How to run each workload that works on the GeForce 9600 GT (512 MB, sm_11, NVIDIA 340) with the ggml-tesla backend,
+with the flags that were measured to work. Measurements are in [RESULTS.md](RESULTS.md).
+
+## Environment
+
+Every process needs the 340 driver libraries and the old-glibc execstack tunable:
+
+```sh
+export LD_LIBRARY_PATH=/path/to/nvidia-340/lib:<build>/bin
+export GLIBC_TUNABLES=glibc.rtld.execstack=2
+```
+
+Select the card with `-dev TESLA0` and offload with `-ngl`. The card has 512 MB: a model plus its KV cache and compute
+buffers must fit, so 0.5B-class models fit whole, 1-1.7B models only partly (see the table below).
+
+## Chat and completion (llama-server / llama-completion)
+
+```sh
+llama-server -m model.gguf -ngl 99 -dev TESLA0 -fa on -t 4 -c 2048
+```
+
+- Use `-fa on`: flash attention runs on the card for head sizes 32, 64 and 128.
+- Weight types on the card: F32, F16, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K. Other types (Q4_1, Q5_1, Q2_K, IQ*) run
+  their matmuls on the CPU.
+- Large-vocabulary models (Llama-3.2, OLMo-2, Qwen3.5) need `-b 64 -ub 64` or the compute buffer does not fit.
+- Layers that fit 512 MB at `-c 256` (pp64 / tg32 tokens per second, card vs CPU):
+
+| Model | `-ngl` | card | CPU |
+|---|---|---|---|
+| LFM2.5-350M Q4_K_M | 99 | (pp128 87.6, tg ~37) | |
+| gemma-3-270m-it Q4_K_M | 99 | 109.2 / 15.0 | 19.3 / 11.8 |
+| qwen2.5-0.5b-instruct Q4_K_M (imatrix) | 99 | 43.0 / 11.4 | 5.5 / 4.5 |
+| Qwen3-0.6B Q5_K_M | 20 | 13.8 / 7.3 | 5.8 / 4.3 |
+| rStar-Coder-Qwen3-0.6B Q8_0 | 16 | 27.0 / 14.4 | 18.5 / 9.9 |
+| Qwen3.5-0.8B Q8_0 | 8 | 17.9 / 7.1 | 15.8 / 7.1 |
+| MiniCPM5-1B Q8_0 | 9 | 15.4 / 7.6 | 12.5 / 7.3 |
+| LFM2.5-1.2B Q4_K_M | 9 | 4.6 / 3.9 | 2.7 / 2.3 |
+| Llama-3.2-1B Q4_K_M | 6 | 3.9 / 3.2 | 2.9 / 2.3 |
+| Qwen2.5-1.5B Q3_K_S-hq4 | 16 | 4.6 / 2.2 | 2.9 / 2.2 |
+| Qwen3-1.7B Q3_K_S-hq4 | 12 | 3.7 / 2.2 | 2.7 / 1.9 |
+| gemma-3-1b-it Q8_0 | does not fit | | 11.9 / 6.2 |
+
+## Embeddings
+
+```sh
+llama-embedding -m bge-small-en-v1.5-q8_0.gguf -ngl 99 -dev TESLA0 -t 4 -f sentences.txt \
+    --embd-separator $'\n' --embd-normalize 2 --embd-output-format json
+```
+
+64 sentences in one batch: bge-small 2.6 s (CPU 3.2 s), embeddinggemma-300M 12.3 s (CPU 14.9 s); cosine vs CPU >= 0.9995.
+
+## Reranking
+
+```sh
+llama-server -m bge-reranker-v2-m3-Q8_0.gguf -ngl 99 -dev TESLA0 -t 4 --reranking --pooling rank
+```
+
+Same order as the CPU, 1.23x faster. Classifier-style models use the same `--pooling rank` head.
+
+## Tool calls
+
+```sh
+llama-server -m functiongemma-270m-it-Q8_0.gguf -ngl 99 -dev TESLA0 -t 4 -fa off -c 2048 -ub 128 --jinja
+llama-server -m granite-4.0-350m-Q8_0.gguf      -ngl 99 -dev TESLA0 -t 4 -c 2048 --jinja
+```
+
+FunctionGemma needs the included parser (patch 0003; upstream has none) and does function calls only. granite needs flash
+attention on (the default) to fit `-c 2048`.
+
+## Vision (LFM2.5-VL-450M)
+
+```sh
+llama-mtmd-cli -m LFM2.5-VL-450M-Q8_0.gguf --mmproj mmproj-LFM2.5-VL-450m-Q8_0.gguf -ngl 99 -dev TESLA0 -t 4 \
+    --no-mmproj-offload -c 1024 -ub 256 --image-max-tokens 256 --image chart.png -p "..."
+```
+
+The projector's 100 MB buffer does not fit next to the model at the default context: keep the projector on the CPU
+(`--no-mmproj-offload`) and use `-c 1024 -ub 256`. 7.8 s vs CPU 13.2 s on the test chart.
+
+## Whisper
+
+Build whisper.cpp v1.9.5 with `WHISPER_USE_SYSTEM_GGML=ON` against this ggml (install the llama.cpp build with
+`cmake --install` and pass `-Dggml_DIR=<prefix>/lib/cmake/ggml`), then run
+with the llama build's `bin` on `LD_LIBRARY_PATH`:
+
+```sh
+whisper-cli -m ggml-small.en-q8_0.bin -f clip.wav -t 4 -bs 1 -bo 1
+```
+
+small.en q8_0: 15.6 s vs CPU 27.8 s on the 11 s JFK clip (WER 0); base.en 5.2 s vs 7.9 s. The first run after a new build
+is slower in total time (cold start).
+
+## Switches
+
+Each new kernel has an off switch that restores the previous path, for bisecting problems:
+`GGML_TESLA_F32_GEMM=0`, `GGML_TESLA_FA_D32=0`, `GGML_TESLA_Q8_GEMM_BIG=0`, `GGML_TESLA_KQ_GEMM_BIG=0`,
+`GGML_TESLA_Q5_0=0`, `GGML_TESLA_Q5_K=0`, `GGML_TESLA_Q3_K=0`, `GGML_TESLA_Q5_DECODE=old`,
+`GGML_TESLA_Q5_0_DECODE=old`, `GGML_TESLA_FA_DECODE=old`, `GGML_TESLA_Q4K_SIDECAR=1` (opt in).
+`GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.
