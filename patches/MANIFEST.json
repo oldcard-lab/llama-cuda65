@@ -5,24 +5,28 @@
   "patches": [
     {
       "file": "0001-ggml-ggml-tesla-backend-for-compute-capability-1.x-N.patch",
-      "sha256": "210afef03c06c59c504c26f444e8d4628b530c109fe8346402f7585a4ceb1eaf"
+      "sha256": "12d9fd198adf192380824fc0e10d153300712ca7c9d79cd685de71e92bab49d0"
     },
     {
       "file": "0002-tests-flash-attention-head-size-32-cases-for-test-ba.patch",
-      "sha256": "31b7e65914498f36afb2996013f879e7d79f7c35e5cdbc4fecc53857cedc1aca"
+      "sha256": "8401ad3238b028d63d1bf89afc0eaf2c47c4c4e65d39b3e1fd4e6c34bac5bc9e"
     },
     {
       "file": "0003-common-FunctionGemma-tool-call-parser.patch",
-      "sha256": "310c51f3f5f5a64c5ccfa34ad764e25438453adda2ba596790875bf9701d92a0"
+      "sha256": "1a80e2926f182856b51cc47f8c820d97e9b8ff655733166c4e5fa35b8bdf3cff"
     },
     {
       "file": "0004-ggml-tesla-K-quant-prompt-GEMMs-dequantize-each-weig.patch",
-      "sha256": "e2772899db57acafe6f2e5ee0b6d2e3be0a159ab9889634be47eb2c5d88c6325"
+      "sha256": "fe9e71d078732deca1fe994ff1aee8760b3c63de3d0552a3354ad397a324a36c"
     },
     {
       "file": "0005-ggml-tesla-coalesced-Q4_K-staging-producer-per-type-.patch",
-      "sha256": "d75208f730503e1da5bcdd64794c2c009af935723cf44798e62968dcedc9b5de"
+      "sha256": "12ad2eaafc0a826376775bae213f0087653a70b5e33675e197d4b7a09e74e45b"
+    },
+    {
+      "file": "0006-ggml-tesla-coalesced-Q6_K-staging-producer-both-K-qu.patch",
+      "sha256": "9eff427b04f9f715e476e530845597a19e50ab4627ca3d00837cf07d4d866f71"
     }
   ],
-  "tree": "1d128444ac6d65ac8b9e381200d00698a53bf7e6"
+  "tree": "800cd9970e66059b7aff587ee75f68e5ac0c2fc8"
 }

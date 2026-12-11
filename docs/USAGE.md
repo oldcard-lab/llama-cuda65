@@ -98,6 +98,6 @@ Each new kernel has an off switch that restores the previous path, for bisecting
 `GGML_TESLA_F32_GEMM=0`, `GGML_TESLA_FA_D32=0`, `GGML_TESLA_Q8_GEMM_BIG=0`, `GGML_TESLA_KQ_GEMM_BIG=0`,
 `GGML_TESLA_Q5_0=0`, `GGML_TESLA_Q5_K=0`, `GGML_TESLA_Q3_K=0`, `GGML_TESLA_Q5_DECODE=old`,
 `GGML_TESLA_Q5_0_DECODE=old`, `GGML_TESLA_FA_DECODE=old`, `GGML_TESLA_KQ_STAGE=0`, `GGML_TESLA_Q4K_SIDECAR=1` (opt in).
-`GGML_TESLA_KQ_STAGE_MIN_N` (default 32 for Q4_K, 64 for Q6_K) and `GGML_TESLA_KQ_STAGE_MB` (default 16) tune the K-quant
-staging; `GGML_TESLA_KQ_STAGE_PRODUCER=old` selects the previous Q4_K staging kernel.
+`GGML_TESLA_KQ_STAGE_MIN_N` (default 32) and `GGML_TESLA_KQ_STAGE_MB` (default 16) tune the K-quant staging;
+`GGML_TESLA_KQ_STAGE_PRODUCER=old` selects the previous staging kernels (and a default of 64).
 `GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.

@@ -69,6 +69,7 @@ is why even a few layers on the card help.
 | Q8_0 128-thread prompt tile (8 warps per SM, 31 registers) | Q8_0 prompt +18-39%; whisper small.en encode 13.9 -> 12.1 s |
 | K-quant weights dequantized once per matmul, then a 128-thread tile | Q6_K prompt GEMM 1.16-1.46x at N >= 128, Q4_K +8-12% at N = 512; LFM2.5 Q4_K_M pp128 +5%, pp512 +8% |
 | Coalesced Q4_K staging (2.6x faster staging) | LFM2.5 Q4_K_M vs no staging: ub32 +3.9%, ub128 +6.7%, pp512 +8.8% |
+| Coalesced Q6_K staging (2.0x faster staging) | Q6_K prompt GEMM at N = 32: 0.85-0.87x -> 1.05-1.11x vs the unstaged tile |
 | Tiled and split-KV flash-attention decode | LFM2.5 decode at depth 2048 26.2 -> 30.1 |
 
 ## What did not work (kept for reference)

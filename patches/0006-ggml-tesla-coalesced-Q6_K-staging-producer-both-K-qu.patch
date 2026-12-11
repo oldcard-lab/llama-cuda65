@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Thu, 10 Dec 2026 21:54:22 -0600
+Subject: [PATCH 6/6] ggml-tesla: coalesced Q6_K staging producer; both K-quant
+ types stage from N >= 32
+
+The Q6_K staging kernel reads and writes aligned 64-byte half-warp segments
+through shared memory, like the Q4_K one; the staged bytes are unchanged
+and Q6_K staging is 2.0x faster on the GeForce 9600 GT, so staged Q6_K now
+wins at N = 32 as well. GGML_TESLA_KQ_STAGE_PRODUCER=old selects both
+previous producers (and the N >= 64 default).
+---
+ ggml/src/ggml-tesla/ggml-tesla.cpp            |   2 +-
+ ggml/src/ggml-tesla/tesla-kernel-abi.h        |   2 +-
+ .../src/ggml-tesla/tesla-kernels-kq-stage.cuh | 117 +++++++++++++++++-
+ ggml/src/ggml-tesla/tesla-kq-stage.h          |  13 +-
+ ggml/src/ggml-tesla/tesla-ops-kquant.cpp      |   9 +-
+ ggml/src/ggml-tesla/test/test_c95.h           |  14 ++-
+ ggml/src/ggml-tesla/test/test_c96.h           |  70 ++++++-----
+ ggml/src/ggml-tesla/test/test_mm.c            |  14 ++-
+ 8 files changed, 188 insertions(+), 53 deletions(-)
+
+diff --git a/ggml/src/ggml-tesla/ggml-tesla.cpp b/ggml/src/ggml-tesla/ggml-tesla.cpp
+index af1f9f6..b1f9ceb 100644
+--- a/ggml/src/ggml-tesla/ggml-tesla.cpp
++++ b/ggml/src/ggml-tesla/ggml-tesla.cpp
+@@ -1132,7 +1132,7 @@ bool tesla_kq_staged_or_wide(tesla_backend_context &ctx, const tesla_mul_mat_par
+         last = (unsigned)p.nrows - (((unsigned)p.nrows - 1) / chunk) * chunk;
+     }
+     const bool q4 = p.type0 == TESLA_TYPE_Q4_K;
+-    const char *producer = q4 ? tesla_q4_stage_producer() : TESLA_Q6_STAGE;
++    const char *producer = tesla_stage_producer(q4);
+     std::lock_guard<std::mutex> lock(ctx.splitk_mutex);
+     const uint64_t bytes = (uint64_t)chunk * (p.ncols_k/256) * TESLA_Q8S_BLOCK_BYTES;
+     // r95 P3: staging launches one GEMM per weight plane and chunk; keep the 16-CTA rule per launch.
+diff --git a/ggml/src/ggml-tesla/tesla-kernel-abi.h b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+index e12992e..3c76f14 100644
+--- a/ggml/src/ggml-tesla/tesla-kernel-abi.h
++++ b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdint.h>
+ 
+-#define TESLA_ABI_VERSION 20u  /* C96 adds a separately selectable C95 Q4_K producer. */
++#define TESLA_ABI_VERSION 21u  /* C97 changes the Q6_K row grid and retains the C95 entry. */
+ 
+ #define TESLA_SMALLOPS_THREADS 128u
+ 
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-kq-stage.cuh b/ggml/src/ggml-tesla/tesla-kernels-kq-stage.cuh
+index ae9f2cc..e6680c1 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-kq-stage.cuh
++++ b/ggml/src/ggml-tesla/tesla-kernels-kq-stage.cuh
+@@ -74,7 +74,7 @@ static __device__ __forceinline__ void kqs_pack(tesla_kq_stage_params &p) {
+ extern "C" __global__ __launch_bounds__(128, 2) void tesla_kq_stage_q4_k_old(tesla_kq_stage_params p) {
+     kqs_pack<true>(p);
+ }
+-extern "C" __global__ __launch_bounds__(128, 2) void tesla_kq_stage_q6_k(tesla_kq_stage_params p) {
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_kq_stage_q6_k_old(tesla_kq_stage_params p) {
+     kqs_pack<false>(p);
+ }
+ 
+@@ -185,6 +185,121 @@ extern "C" __global__ __launch_bounds__(128, 2) void tesla_kq_stage_q4_k(tesla_k
+     }
+ }
+ 
++// A warp consumes one four-block group. The same 256 shared words serve as
++// a transpose, as two bounded input windows on tails, then as scale scratch.
++struct q6s_warp {
++    unsigned words[256];
++    float delta[4];
++};
++
++static __device__ __forceinline__ unsigned q6s_center(unsigned lo, unsigned hi) {
++    const unsigned q = (lo & 0x0f0f0f0fu) | ((hi & 0x03030303u) << 4);
++    return (q + 0x60606060u) ^ 0x80808080u;
++}
++
++// In each 16-word output sector, XOR the block and the 128-weight half
++// into distinct bank bits. This is its own inverse on the low four bits.
++static __device__ __forceinline__ unsigned q6s_slot(unsigned w) {
++    return w ^ ((w >> 6) | ((w >> 2) & 8));
++}
++
++static __device__ __forceinline__ void q6s_full(volatile unsigned *words,
++        const unsigned *low, const unsigned *high, unsigned *dst, unsigned lane) {
++    // All three 64-word input planes have the same physical sector phase.
++    // Lane k reads physical word k even on the rows between aligned rows.
++    const int start = (int)lane - (int)(((size_t)low >> 2) & 15);
++    for (int i = start; i < 64; i += 32) {
++        if (i < 0) continue;
++        const unsigned a = low[i], b = low[64+i], h = high[i];
++        // i = 16*column + 4*block + 2*half + part. Each input triple
++        // supplies one word in each of the four 32-weight quarters.
++        const unsigned w = ((i & 12) << 4) | ((i & 2) << 4) | ((i & 1) << 2) | (i >> 4);
++        const unsigned slot = q6s_slot(w);
++        words[slot]        = q6s_center(a,      h);
++        words[slot ^ 8]    = q6s_center(b,      h >> 2);
++        words[slot + 16]   = q6s_center(a >> 4, h >> 4);
++        words[(slot+16)^8] = q6s_center(b >> 4, h >> 6);
++    }
++    #pragma unroll
++    for (unsigned i = 0; i < 8; ++i) {
++        const unsigned w = 32*i + lane;
++        dst[80*(i >> 1) + 32*(i & 1) + lane] = words[q6s_slot(w)];
++    }
++}
++
++static __device__ __forceinline__ void q6s_tail(volatile unsigned *words,
++        const unsigned char *low, const unsigned char *high, unsigned *dst,
++        unsigned count, unsigned lane) {
++    // Allow one extra physical word per window on a byte-shifted row.
++    q4s_window(words, low, 32*count, lane);
++    q4s_window(words+129, high, 16*count, lane);
++    const unsigned shift = 8*((size_t)low & 3), width = 4*count;
++    for (unsigned i = lane; i < 64*count; i += 32) {
++        const unsigned b = i >> 6, w = i & 63, quarter = (w >> 3) & 3;
++        const unsigned j = (w & 3)*width + 4*b + 2*(w >> 5) + ((w >> 2) & 1);
++        const unsigned a = q4s_word(words, j + (quarter & 1)*4*width, shift);
++        const unsigned h = q4s_word(words+129, j, shift);
++        dst[80*b+w] = q6s_center(a >> (4*(quarter >> 1)), h >> (2*quarter));
++    }
++}
++
++template<bool Full>
++static __device__ __forceinline__ void q6s_coefficients(volatile q6s_warp &s,
++        const unsigned char *sc, const unsigned char *d, unsigned *dst,
++        unsigned count, unsigned lane) {
++    const unsigned shift = Full ? 0 : 8*((size_t)sc & 3); // d shares the byte phase
++    if (Full) {
++        const unsigned i = lane - (((size_t)sc >> 2) & 15);
++        if (i < 16) s.words[i] = ((const unsigned *)sc)[i];
++        const unsigned j = lane - (((size_t)d >> 2) & 15);
++        if (j < 2) s.words[17+j] = ((const unsigned *)d)[j];
++    } else {
++        q4s_window(s.words, sc, 4*count, lane);
++        q4s_window(s.words+17, d, count/2, lane);
++    }
++    if (lane < count) {
++        unsigned bits;
++        if (!Full && lane+1 == count && (count & 1)) { // final unpaired half
++            bits = d[2*lane] | ((unsigned)d[2*lane+1] << 8);
++        } else {
++            bits = q4s_word(s.words+17, lane >> 1, shift) >> (16*(lane & 1));
++        }
++        s.delta[lane] = tesla_half_to_float((unsigned short)bits);
++    }
++    for (unsigned i = lane; i < 16*count; i += 32) {
++        const unsigned b = i >> 4, field = i & 15;
++        const unsigned j = 4*b + 2*(field >> 3) + (field & 1);
++        const unsigned scales = q4s_word(s.words, j, shift);
++        const signed char scale = (signed char)(scales >> (8*((field >> 1)&3)));
++        ((float *)dst)[80*b+64+field] = s.delta[b] * (float)scale;
++    }
++}
++
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_kq_stage_q6_k(tesla_kq_stage_params p) {
++    __shared__ q6s_warp warps[4];
++    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
++    volatile q6s_warp &s = warps[warp];
++    for (unsigned r = 4u*blockIdx.y + warp; r < p.rows; r += 4u*gridDim.y) {
++        const tesla_mm_addr_t row = (tesla_mm_addr_t)p.src + r*(tesla_mm_addr_t)p.pitch;
++        for (unsigned tile = 4u*blockIdx.x; tile < p.blocks; tile += 4u*gridDim.x) {
++            const unsigned count = min(4u, p.blocks-tile);
++            const unsigned char *base = (const unsigned char *)(unsigned long long)row;
++            const unsigned char *low = base + 128u*tile;
++            const unsigned char *high = base + 128u*p.blocks + 64u*tile;
++            unsigned *dst = (unsigned *)(unsigned long long)(tesla_mm_addr_t)p.dst + ((size_t)r*p.blocks+tile)*80;
++            const unsigned char *sc = base + 192u*p.blocks + 16u*tile;
++            const unsigned char *d = base + 208u*p.blocks + 2u*tile;
++            if (count == 4 && !(row & 3)) {
++                q6s_full(s.words, (const unsigned *)low, (const unsigned *)high, dst, lane);
++                q6s_coefficients<true>(s, sc, d, dst, 4, lane);
++            } else {
++                q6s_tail(s.words, low, high, dst, count, lane);
++                q6s_coefficients<false>(s, sc, d, dst, count, lane);
++            }
++        }
++    }
++}
++
+ struct q8s_tile {
+     unsigned pw[64][21];  // 16 code words, four coefficients, bank skew
+     float sx[16][33];
+diff --git a/ggml/src/ggml-tesla/tesla-kq-stage.h b/ggml/src/ggml-tesla/tesla-kq-stage.h
+index edb884a..f0025b9 100644
+--- a/ggml/src/ggml-tesla/tesla-kq-stage.h
++++ b/ggml/src/ggml-tesla/tesla-kq-stage.h
+@@ -19,6 +19,7 @@ typedef char tesla_check_stage_params[(sizeof(tesla_kq_stage_params) == 32) ? 1
+ #define TESLA_Q4_STAGE "tesla_kq_stage_q4_k"
+ #define TESLA_Q4_STAGE_OLD "tesla_kq_stage_q4_k_old"
+ #define TESLA_Q6_STAGE "tesla_kq_stage_q6_k"
++#define TESLA_Q6_STAGE_OLD "tesla_kq_stage_q6_k_old"
+ #define TESLA_Q4_Q8S "tesla_mul_mat_q8s_rb64x32t128_bias"
+ #define TESLA_Q6_Q8S "tesla_mul_mat_q8s_rb64x32t128"
+ 
+@@ -61,14 +62,20 @@ static inline void tesla_stage_chunk(const tesla_mul_mat_params *p, uint64_t scr
+ static inline unsigned tesla_stage_grid(unsigned n) { return n < 65535u ? n : 65535u; }
+ 
+ static inline unsigned tesla_stage_grid_y(unsigned rows, const char *producer) {
+-    return tesla_stage_grid(strcmp(producer, TESLA_Q4_STAGE) == 0 ? 1u+(rows-1)/4 : rows);
++    const int four_rows = strcmp(producer, TESLA_Q4_STAGE) == 0 || strcmp(producer, TESLA_Q6_STAGE) == 0;
++    return tesla_stage_grid(four_rows ? 1u+(rows-1)/4 : rows);
+ }
+ 
+ #ifdef __cplusplus
+-inline const char *tesla_q4_stage_producer() {
++inline bool tesla_stage_old_producers() {
+     static const char *const setting = getenv("GGML_TESLA_KQ_STAGE_PRODUCER");
+     static const bool old = setting && strcmp(setting, "old") == 0;
+-    return old ? TESLA_Q4_STAGE_OLD : TESLA_Q4_STAGE;
++    return old;
++}
++
++inline const char *tesla_stage_producer(bool q4) {
++    if (q4) return tesla_stage_old_producers() ? TESLA_Q4_STAGE_OLD : TESLA_Q4_STAGE;
++    return tesla_stage_old_producers() ? TESLA_Q6_STAGE_OLD : TESLA_Q6_STAGE;
+ }
+ #endif
+ #endif
+diff --git a/ggml/src/ggml-tesla/tesla-ops-kquant.cpp b/ggml/src/ggml-tesla/tesla-ops-kquant.cpp
+index 969404f..8946c81 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-kquant.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-kquant.cpp
+@@ -101,18 +101,15 @@ bool tesla_kq_staged_or_wide(tesla_backend_context &ctx, const tesla_mul_mat_par
+ 
+ static bool tesla_kq_stage_enabled(bool q4, unsigned n) {
+     const char *enabled = std::getenv("GGML_TESLA_KQ_STAGE");
+-    // r96: the coalesced Q4_K producer (c96) wins from N = 32; Q6_K and the old Q4_K producer only from N = 64.
+-    // GGML_TESLA_KQ_STAGE_MIN_N overrides both.
+     static const unsigned env_min = tesla_stage_setting(std::getenv("GGML_TESLA_KQ_STAGE_MIN_N"), 0);
+-    static const bool q4_fast = std::strcmp(tesla_q4_stage_producer(), TESLA_Q4_STAGE) == 0;
+-    const unsigned min_n = env_min ? env_min : (q4 && q4_fast ? 32u : 64u);
++    const unsigned min_n = env_min ? env_min : (tesla_stage_old_producers() ? 64u : 32u);
+     if ((enabled && std::strcmp(enabled, "0") == 0) || n < min_n) return false;
+     if (q4) {
+-        static const bool fits = tesla::kernel_zero_local(tesla_q4_stage_producer(), 32) &&
++        static const bool fits = tesla::kernel_zero_local(tesla_stage_producer(true), 32) &&
+                                  tesla::kernel_zero_local(TESLA_Q4_Q8S, 32);
+         return fits;
+     }
+-    static const bool fits = tesla::kernel_zero_local(TESLA_Q6_STAGE, 32) &&
++    static const bool fits = tesla::kernel_zero_local(tesla_stage_producer(false), 32) &&
+                              tesla::kernel_zero_local(TESLA_Q6_Q8S, 32);
+     return fits;
+ }
+diff --git a/ggml/src/ggml-tesla/test/test_c95.h b/ggml/src/ggml-tesla/test/test_c95.h
+index b62019f..280c222 100644
+--- a/ggml/src/ggml-tesla/test/test_c95.h
++++ b/ggml/src/ggml-tesla/test/test_c95.h
+@@ -1,4 +1,6 @@
+ /* Included by test_mm.c to use its driver functions and bitwise comparators. */
++enum { C97_N32_CROSSOVER = 3 };
++
+ static int c95_resources(CUmodule mod) {
+     const char *names[] = {TESLA_Q4_STAGE, TESLA_Q4_Q8S, TESLA_Q6_STAGE, TESLA_Q6_Q8S};
+     int failed = 0;
+@@ -38,7 +40,7 @@ static int c95_sequence(CUfunction pack, const char *name, CUfunction gemm, cons
+ }
+ 
+ static int c95_compare(CUmodule mod, const struct c79_format *f, tesla_mul_mat_params p,
+-                       float *wide, float *out, size_t count, size_t guard, int force_chunks) {
++                       float *wide, float *out, size_t count, size_t guard, int force_chunks, int require_win) {
+     const int q4 = p.type0 == TESLA_TYPE_Q4_K, reps = 3;
+     const char *name = q4 ? TESLA_Q4_STAGE : TESLA_Q6_STAGE;
+     const unsigned mb = tesla_stage_setting(getenv("GGML_TESLA_KQ_STAGE_MB"), 16);
+@@ -80,13 +82,15 @@ static int c95_compare(CUmodule mod, const struct c79_format *f, tesla_mul_mat_p
+     if (pMemcpyDtoH(out, p.dst, out_bytes) || check_guard("q8s", out, count, guard) ||
+         check_identity(wide, out, count, 0, "rb64x32", "q8s") ||
+         pMemcpyDtoH(out, scratch+bytes, guard*sizeof(float)) || check_guard("q8s scratch", out, 0, guard)) goto done;
+-    printf("C95 %s K=%d M=%d N=%d weights=%dx%d batch=%dx%d cap_MiB=%u rows_per_chunk=%u "
++    printf("%s %s K=%d M=%d N=%d weights=%dx%d batch=%dx%d cap_MiB=%u rows_per_chunk=%u "
+            "rb64x32_ms=%.3f stage_only_ms=%.3f stage_plus_gemm_ms=%.3f GFLOP/s=%.2f speedup=%.3fx bit_identical=yes\n",
+-           f->name, p.ncols_k, p.nrows, p.ncols_dst, p.ne02, p.ne03, p.ne12, p.ne13, mb, chunk,
++           require_win ? "C97" : "C95", f->name, p.ncols_k, p.nrows, p.ncols_dst, p.ne02, p.ne03, p.ne12, p.ne13, mb, chunk,
+            wide_s*1e3, stage_s*1e3, total_s*1e3, 2.0*p.ncols_k*count/(total_s*1e9), wide_s/total_s);
+-    failed = 0;
++    failed = require_win && !(total_s < wide_s);
++    if (failed) fprintf(stderr, "C97 N=32 crossover missed for K=%d M=%d\n", p.ncols_k, p.nrows);
+ done:
+-    if (failed) fprintf(stderr, "C95 failed %s K=%d M=%d N=%d cap=%u MiB\n", f->name, p.ncols_k, p.nrows, p.ncols_dst, mb);
++    if (failed) fprintf(stderr, "%s failed %s K=%d M=%d N=%d cap=%u MiB\n",
++                        require_win ? "C97" : "C95", f->name, p.ncols_k, p.nrows, p.ncols_dst, mb);
+     pMemFree(scratch);
+     return failed;
+ }
+diff --git a/ggml/src/ggml-tesla/test/test_c96.h b/ggml/src/ggml-tesla/test/test_c96.h
+index 7c71547..c9e6ae8 100644
+--- a/ggml/src/ggml-tesla/test/test_c96.h
++++ b/ggml/src/ggml-tesla/test/test_c96.h
+@@ -1,6 +1,6 @@
+ /* Included by test_mm.c. Compare each scratch image before the next chunk
+  * reuses it. Distinct fills also catch a byte left unwritten by both kernels. */
+-static int c96_images(const tesla_mul_mat_params *p, unsigned chunk, CUdeviceptr allocation,
++static int stage_images(const char *label, const tesla_mul_mat_params *p, unsigned chunk, CUdeviceptr allocation,
+         CUfunction fn[2], const char *const names[2], unsigned char *images[2], int small_grid) {
+     const unsigned guard = 64;
+     for (int w3 = 0; w3 < p->ne03; ++w3) for (int w2 = 0; w2 < p->ne02; ++w2) {
+@@ -21,8 +21,8 @@ static int c96_images(const tesla_mul_mat_params *p, unsigned chunk, CUdeviceptr
+                 CHECK(pMemcpyDtoH(images[v], allocation, bytes+2*guard));
+                 for (unsigned j = 0; j < guard; ++j) {
+                     if (images[v][j] != fill || images[v][guard+bytes+j] != fill) {
+-                        fprintf(stderr, "C96 %s scratch guard offset=%u plane=%d,%d first=%u\n",
+-                                names[v], j, w2, w3, first);
++                        fprintf(stderr, "%s %s scratch guard offset=%u plane=%d,%d first=%u\n",
++                                label, names[v], j, w2, w3, first);
+                         return 1;
+                     }
+                 }
+@@ -31,8 +31,8 @@ static int c96_images(const tesla_mul_mat_params *p, unsigned chunk, CUdeviceptr
+                 size_t i = 0;
+                 while (images[0][guard+i] == images[1][guard+i]) ++i;
+                 size_t block = i / TESLA_Q8S_BLOCK_BYTES;
+-                fprintf(stderr, "C96 plane=%d,%d row=%zu block=%zu byte=%zu old=%02x new=%02x\n",
+-                        w2,w3, first+block/s.blocks, block%s.blocks, i%TESLA_Q8S_BLOCK_BYTES,
++                fprintf(stderr, "%s plane=%d,%d row=%zu block=%zu byte=%zu old=%02x new=%02x\n",
++                        label, w2,w3, first+block/s.blocks, block%s.blocks, i%TESLA_Q8S_BLOCK_BYTES,
+                         images[0][guard+i], images[1][guard+i]);
+                 return 1;
+             }
+@@ -41,14 +41,15 @@ static int c96_images(const tesla_mul_mat_params *p, unsigned chunk, CUdeviceptr
+     return 0;
+ }
+ 
+-static int c96_case(CUfunction fn[2], const char *const names[2], int K, int M, int N,
++static int stage_case(int q4, CUfunction fn[2], const char *const names[2], int K, int M, int N,
+                     unsigned shift, unsigned pad, int chunked) {
+-    const unsigned blocks = (unsigned)K/256, pitch = blocks*144 + pad;
++    const char *label = q4 ? "C96 Q4_K" : "C97 Q6_K";
++    const unsigned blocks = (unsigned)K/256, pitch = blocks*(q4 ? 144 : 210) + pad;
+     const unsigned planes = chunked ? 4 : 1;
+     const size_t source_bytes = shift + (size_t)planes*M*pitch - pad;
+     unsigned char *source = (unsigned char *)malloc(source_bytes);
+     tesla_mul_mat_params p = {0};
+-    p.ncols_k = K; p.nrows = M; p.ncols_dst = N; p.type0 = TESLA_TYPE_Q4_K;
++    p.ncols_k = K; p.nrows = M; p.ncols_dst = N; p.type0 = q4 ? TESLA_TYPE_Q4_K : TESLA_TYPE_Q6_K;
+     p.nb01 = pitch; p.nb02 = (size_t)M*pitch;
+     p.ne02 = p.ne03 = chunked ? 2 : 1;
+     p.ne12 = chunked ? 4 : N == 33 ? 2 : 1; p.ne13 = chunked ? 4 : 1;
+@@ -61,22 +62,22 @@ static int c96_case(CUfunction fn[2], const char *const names[2], int K, int M,
+     int failed = 1;
+     if (!chunk || (chunked && chunk != 768) || !source || !images[0] || !images[1]) goto done;
+     // Every packed byte permutation is valid. Randomize it directly, including
+-    // all high scale bits. Put finite half patterns and both zeros into d/dmin.
++    // all scale bits. Put finite half patterns and signed zeros into d/dmin.
+     for (size_t i = 0; i < source_bytes; ++i) source[i] = (unsigned char)rng_u32();
+     for (unsigned r = 0; r < planes*(unsigned)M; ++r) for (unsigned b = 0; b < blocks; ++b) {
+-        unsigned char *h = source + shift + (size_t)r*pitch + 128*blocks + 16*b;
+-        uint16_t d[2];
+-        for (int f = 0; f < 2; ++f) {
+-            d[f] = (uint16_t)rng_u32();
+-            if ((d[f] & 0x7c00) == 0x7c00) d[f] &= 0xfbff;
+-            if (((r+b+f)&15) == 0) d[f] &= 0x8000;
++        unsigned char *h = source + shift + (size_t)r*pitch +
++                           (q4 ? 128*blocks + 16*b : q6kp_d_byte(blocks, b));
++        for (int f = 0; f < (q4 ? 2 : 1); ++f) {
++            uint16_t d = (uint16_t)rng_u32();
++            if ((d & 0x7c00) == 0x7c00) d &= 0xfbff;
++            if (((r+b+f)&15) == 0) d &= 0x8000;
++            memcpy(h+2*f, &d, sizeof(d));
+         }
+-        memcpy(h, d, sizeof(d));
+     }
+     if (pMemAlloc(&weight, source_bytes) || pMemAlloc(&scratch, image_bytes) ||
+         pMemcpyHtoD(weight, source, source_bytes)) goto done;
+     p.src0 = weight+shift;
+-    if (c96_images(&p, chunk, scratch, fn, names, images, shift || pad)) goto done;
++    if (stage_images(label, &p, chunk, scratch, fn, names, images, shift || pad)) goto done;
+     // Warm each complete sequence, then alternate order (AB, BA). Only
+     // launches and the final synchronization are inside each timed interval.
+     for (int v = 0; v < 2; ++v)
+@@ -89,21 +90,22 @@ static int c96_case(CUfunction fn[2], const char *const names[2], int K, int M,
+         if (pCtxSynchronize()) goto done;
+         elapsed[v] += (seconds_now()-start)/6;
+     }
+-    printf("C96 Q4_K K=%d M=%d N=%d shift=%u pitch=%u planes=%u rows_per_chunk=%u "
++    printf("%s K=%d M=%d N=%d shift=%u pitch=%u planes=%u rows_per_chunk=%u "
+            "old_ms=%.3f new_ms=%.3f speedup=%.3fx staged_bytes_identical=yes\n",
+-           K,M,N,shift,pitch,planes,chunk,elapsed[0]*1e3,elapsed[1]*1e3,elapsed[0]/elapsed[1]);
++           label,K,M,N,shift,pitch,planes,chunk,elapsed[0]*1e3,elapsed[1]*1e3,elapsed[0]/elapsed[1]);
+     failed = 0;
+ done:
+-    if (failed) fprintf(stderr, "C96 failed K=%d M=%d N=%d shift=%u pitch=%u\n", K,M,N,shift,pitch);
++    if (failed) fprintf(stderr, "%s failed K=%d M=%d N=%d shift=%u pitch=%u\n", label,K,M,N,shift,pitch);
+     if (scratch) pMemFree(scratch);
+     if (weight) pMemFree(weight);
+     free(images[1]); free(images[0]); free(source);
+     return failed;
+ }
+ 
+-static int c96_run(CUmodule mod) {
++static int stage_ab_run(CUmodule mod, int q4) {
+     CUfunction fn[2];
+-    const char *names[] = {TESLA_Q4_STAGE_OLD, TESLA_Q4_STAGE};
++    const char *names[] = {q4 ? TESLA_Q4_STAGE_OLD : TESLA_Q6_STAGE_OLD,
++                           q4 ? TESLA_Q4_STAGE : TESLA_Q6_STAGE};
+     LOAD(pFuncGetAttribute, "cuFuncGetAttribute");
+     for (int v = 0; v < 2; ++v) {
+         int regs, shared, local;
+@@ -111,21 +113,29 @@ static int c96_run(CUmodule mod) {
+         CHECK(pFuncGetAttribute(&regs, 4, fn[v]));
+         CHECK(pFuncGetAttribute(&shared, 1, fn[v]));
+         CHECK(pFuncGetAttribute(&local, 3, fn[v]));
+-        printf("C96 %s registers=%d shared_bytes=%d local_bytes=%d\n", names[v], regs, shared, local);
++        printf("%s %s registers=%d shared_bytes=%d local_bytes=%d\n",
++               q4 ? "C96" : "C97", names[v], regs, shared, local);
+         if (regs <= 0 || regs > 32 || local != 0) return 1;
+     }
+-    if (c96_case(fn, names, 768,67,33, 0,0,0)) return 1;
++    if (stage_case(q4, fn, names, q4 ? 768 : 512,67,33, 0,0,0)) return 1;
+     for (size_t s = 0; s < sizeof(c79_shapes)/sizeof(*c79_shapes); ++s)
+         for (int n = 32; n <= 512; n *= 4)
+-            if (c96_case(fn, names, c79_shapes[s][0],c79_shapes[s][1],n, 0,0,0)) return 1;
++            if (stage_case(q4, fn, names, c79_shapes[s][0],c79_shapes[s][1],n, 0,0,0)) return 1;
+     // Grid 1x1 in the byte check forces both grid-stride loops. Exercise
+     // 1/2/3-block tails and an all-full group at changing sector/byte phases.
+     for (unsigned shift = 1; shift <= 4; ++shift)
+-        if (c96_case(fn, names, (4+shift)*256,67,33, shift,5,0)) return 1;
+-    if (c96_case(fn, names, 1024,851,35, 0,0,1)) return 1;
++        if (stage_case(q4, fn, names, (4+shift)*256,67,33, shift,5,0)) return 1;
++    if (stage_case(q4, fn, names, 1024,851,35, 0,0,1)) return 1;
++
++    if (!q4) {
++        const struct c79_format format = {"Q6_K", NULL, "tesla_mul_mat_q6_k_packed_rb64x32", TESLA_TYPE_Q6_K, 210};
++        int failed = c79_case(mod, &format, 2048,8192,32, 1,C97_N32_CROSSOVER);
++        failed |= c79_case(mod, &format, 1024,1024,32, 1,C97_N32_CROSSOVER);
++        return failed;
++    }
+ 
+     // Measure the N=64 crossover and N=128 win including unchanged GEMM.
+-    const struct c79_format q4 = {"Q4_K", NULL, "tesla_mul_mat_q4_k_packed_rb64x32", TESLA_TYPE_Q4_K, 144};
+-    if (c79_case(mod, &q4, 2048,8192,64, 1,1)) return 1;
+-    return c79_case(mod, &q4, 2048,8192,128, 1,1);
++    const struct c79_format format = {"Q4_K", NULL, "tesla_mul_mat_q4_k_packed_rb64x32", TESLA_TYPE_Q4_K, 144};
++    if (c79_case(mod, &format, 2048,8192,64, 1,1)) return 1;
++    return c79_case(mod, &format, 2048,8192,128, 1,1);
+ }
+diff --git a/ggml/src/ggml-tesla/test/test_mm.c b/ggml/src/ggml-tesla/test/test_mm.c
+index dae5c10..1b8b7a8 100644
+--- a/ggml/src/ggml-tesla/test/test_mm.c
++++ b/ggml/src/ggml-tesla/test/test_mm.c
+@@ -584,7 +584,7 @@ static int c79_case(CUmodule mod, const struct c79_format *f, int K, int M, int
+         p.nb13 = p.ne12*p.nb12; p.nb3 = p.ne12*p.nb2;
+     }
+     if (c95) {
+-        failed = c95_compare(mod, f, p, out[0], out[1], count, guard, c95 == 2);
++        failed = c95_compare(mod, f, p, out[0], out[1], count, guard, c95 == 2, c95 == C97_N32_CROSSOVER);
+         goto cleanup;
+     }
+     printf("C79 %s K=%d M=%d N=%d batch=%d", f->name, K, M, N, batches);
+@@ -657,8 +657,8 @@ static int c79_run(CUmodule mod, int c95) {
+ #include "test_c81.h"
+ #include "test_c83.h"
+ 
+-static int run_mm(int argc, char **argv, int c75, int c77, int c79, int c80, int c81, int c83, int c92, int c95, int c96) {
+-    if (argc != 2 && !c75 && !c77 && !c79 && !c80 && !c81 && !c83 && !c92 && !c95 && !c96) { fprintf(stderr, "usage: %s module.ptx-or-cubin [--c75|--c77|--c79|--c80|--c81|--c83|--c92|--c95|--c96]\n", argv[0]); return 2; }
++static int run_mm(int argc, char **argv, int c75, int c77, int c79, int c80, int c81, int c83, int c92, int c95, int c96, int c97) {
++    if (argc != 2 && !c75 && !c77 && !c79 && !c80 && !c81 && !c83 && !c92 && !c95 && !c96 && !c97) { fprintf(stderr, "usage: %s module.ptx-or-cubin [--c75|--c77|--c79|--c80|--c81|--c83|--c92|--c95|--c96|--c97]\n", argv[0]); return 2; }
+     lib = dlopen("libcuda.so.1", RTLD_NOW);
+     if (!lib) { fprintf(stderr, "dlopen libcuda.so.1: %s\n", dlerror()); return 2; }
+     if (load_driver() != 0) return 2;
+@@ -683,8 +683,8 @@ static int run_mm(int argc, char **argv, int c75, int c77, int c79, int c80, int
+         pModuleUnload(mod); pCtxDestroy(ctx); free(image);
+         return failed;
+     }
+-    if (c77 || c79 || c81 || c83 || c92 || c95 || c96) {
+-        int failed = c96 ? c96_run(mod) : c83 ? c83_run(mod, 0) : c81 ? c81_run(mod, 0) : (c79 || c95) ? c79_run(mod, c95) : c77_run(mod, c92);
++    if (c77 || c79 || c81 || c83 || c92 || c95 || c96 || c97) {
++        int failed = (c96 || c97) ? stage_ab_run(mod, c96) : c83 ? c83_run(mod, 0) : c81 ? c81_run(mod, 0) : (c79 || c95) ? c79_run(mod, c95) : c77_run(mod, c92);
+         pModuleUnload(mod); pCtxDestroy(ctx); free(image);
+         return failed;
+     }
+@@ -731,7 +731,9 @@ int main(int argc, char **argv) {
+     const int c92 = argc == 3 && strcmp(argv[2], "--c92") == 0;
+     const int c95 = argc == 3 && strcmp(argv[2], "--c95") == 0;
+     const int c96 = argc == 3 && strcmp(argv[2], "--c96") == 0;
+-    const int status = run_mm(argc, argv, c75, c77, c79, c80, c81, c83, c92, c95, c96);
++    const int c97 = argc == 3 && strcmp(argv[2], "--c97") == 0;
++    const int status = run_mm(argc, argv, c75, c77, c79, c80, c81, c83, c92, c95, c96, c97);
++    if (c97) puts(status == 0 ? "TEST_MM C97 PASS" : "TEST_MM C97 FAIL");
+     if (c96) puts(status == 0 ? "TEST_MM C96 PASS" : "TEST_MM C96 FAIL");
+     if (c95) puts(status == 0 ? "TEST_MM C95 PASS" : "TEST_MM C95 FAIL");
+     if (c92) puts(status == 0 ? "TEST_MM C92 PASS" : "TEST_MM C92 FAIL");
