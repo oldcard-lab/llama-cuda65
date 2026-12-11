@@ -1,0 +1,1549 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Fri, 11 Dec 2026 14:14:12 -0600
+Subject: [PATCH 9/9] ggml-tesla: unfused flash-attention prompt path for head
+ size 64
+
+Prompts of 64 or more queries with head size 64 and F16 K/V now run
+attention as separate steps: K and V are converted to F32 once per group of
+heads, then for each chunk of queries an F32 matrix multiply computes the
+scores, a row softmax applies the optional mask, and a second matrix multiply
+that skips zero weights produces the output. Scratch memory is planned from
+what can actually be allocated and released after each op; when nothing fits,
+the previous kernel runs. On the GeForce 9600 GT, attention for whisper
+small.en takes 27% less time and encoding is 6-8% faster; batched-prompt
+perplexity stays within 0.05% of the previous kernel. GGML_TESLA_FA_UNFUSED=0
+selects the previous kernel and GGML_TESLA_FA_TRACE=1 prints the plan.
+---
+ ggml/src/ggml-tesla/ggml-tesla.cpp           |  56 ++-
+ ggml/src/ggml-tesla/tesla-abi-fattn.h        |  29 ++
+ ggml/src/ggml-tesla/tesla-driver.cpp         |   4 +-
+ ggml/src/ggml-tesla/tesla-driver.h           |   2 +-
+ ggml/src/ggml-tesla/tesla-kernel-abi.h       |   2 +-
+ ggml/src/ggml-tesla/tesla-kernels-fattn.cu   |  90 +++++
+ ggml/src/ggml-tesla/tesla-kernels-mm.cu      | 108 ++++++
+ ggml/src/ggml-tesla/tesla-ops-fattn.cpp      | 238 ++++++++++++-
+ ggml/src/ggml-tesla/test/test_c105.h         | 159 +++++++++
+ ggml/src/ggml-tesla/test/test_c105c.h        | 216 ++++++++++++
+ ggml/src/ggml-tesla/test/test_fa_plan.cpp    |  47 +++
+ ggml/src/ggml-tesla/test/test_fa_unfused.cpp | 346 +++++++++++++++++++
+ ggml/src/ggml-tesla/test/test_mm.c           |  20 +-
+ 13 files changed, 1305 insertions(+), 12 deletions(-)
+ create mode 100644 ggml/src/ggml-tesla/test/test_c105.h
+ create mode 100644 ggml/src/ggml-tesla/test/test_c105c.h
+ create mode 100644 ggml/src/ggml-tesla/test/test_fa_plan.cpp
+ create mode 100644 ggml/src/ggml-tesla/test/test_fa_unfused.cpp
+
+diff --git a/ggml/src/ggml-tesla/ggml-tesla.cpp b/ggml/src/ggml-tesla/ggml-tesla.cpp
+index 5f3d8f3..564cb4e 100644
+--- a/ggml/src/ggml-tesla/ggml-tesla.cpp
++++ b/ggml/src/ggml-tesla/ggml-tesla.cpp
+@@ -63,7 +63,7 @@ struct tesla_backend_context {
+     std::mutex splitk_mutex;
+     uint64_t splitk_partial = 0;
+     size_t splitk_bytes = 0;
+-    bool stage_used = false;  // c95: the scratch grew for K-quant staging; released at the end of the graph (r95 P2)
++    bool stage_used = false;  // Release K-quant staging at graph end.
+     ~tesla_backend_context() {
+         if (splitk_partial) tesla::free(splitk_partial);
+     }
+@@ -1119,6 +1119,14 @@ static uint64_t tesla_reserve_partial(tesla_backend_context &ctx, size_t bytes,
+     return ctx.splitk_partial;
+ }
+ 
++// Caller holds splitk_mutex and has fenced all submissions that could read the allocation.
++static void tesla_release_partial(tesla_backend_context &ctx) {
++    tesla::free(ctx.splitk_partial);
++    ctx.splitk_partial = 0;
++    ctx.splitk_bytes = 0;
++    ctx.stage_used = false;
++}
++
+ bool tesla_kq_staged_or_wide(tesla_backend_context &ctx, const tesla_mul_mat_params &p,
+                              const char *wide, unsigned gx, unsigned gy) {
+     static const unsigned mb = tesla_stage_setting(std::getenv("GGML_TESLA_KQ_STAGE_MB"), 16);
+@@ -1159,6 +1167,45 @@ bool tesla_kq_staged_or_wide(tesla_backend_context &ctx, const tesla_mul_mat_par
+     return true;
+ }
+ 
++size_t tesla_fattn_plan(const tesla_fattn_params &p, size_t budget, unsigned &group_heads, unsigned &chunk);
++bool tesla_fattn_launch_unfused(const tesla_fattn_params &p, unsigned batches, unsigned group_heads,
++                                unsigned chunk, uint64_t scratch);
++bool tesla_fattn_launch_r16(const tesla_fattn_params &p, unsigned planes);
++
++bool tesla_fattn_reserve_and_launch(tesla_backend_context &ctx, const tesla_fattn_params &p,
++                                    unsigned batches) {
++    static const bool trace = std::getenv("GGML_TESLA_FA_TRACE") != NULL;
++    std::lock_guard<std::mutex> lock(ctx.splitk_mutex);
++    // Start at the planner's scratch cap. Only a failed reservation rules out
++    // a size: the legacy driver's free-byte estimate can omit allocatable space.
++    size_t budget = SIZE_MAX;
++    unsigned group_heads = 0, chunk = 0;
++    size_t bytes;
++    uint64_t scratch = 0;
++    while ((bytes = tesla_fattn_plan(p, budget, group_heads, chunk)) != 0) {
++        scratch = tesla_reserve_partial(ctx, bytes, false);
++        if (scratch) break;
++        if (trace) std::fprintf(stderr, "ggml-tesla: FA reserve failed group_heads=%u chunk=%u scratch=%zu: %s\n",
++                                group_heads, chunk, bytes, tesla::last_error());
++        budget = bytes - 1;
++    }
++    // The sm_11 SGEMM uses 32-bit device addresses.
++    const bool fits = scratch && (g_device.info.cc_major >= 2 || scratch <= UINT32_MAX-(bytes-1));
++    if (trace) std::fprintf(stderr, "ggml-tesla: FA unfused nq=%u nk=%u heads=%u group_heads=%u chunk=%u scratch=%zu %s\n",
++                            p.nq, p.nk, p.heads, group_heads, chunk, bytes, fits ? "unfused" : "r16-fallback");
++    if (scratch) {
++        const bool launched = fits && tesla_fattn_launch_unfused(p, batches, group_heads, chunk, scratch);
++        // c99 allocates independent repair buffers. Fence even a partial submission
++        // and return the shared reservation before the next graph node allocates.
++        const bool synced = tesla::sync();
++        tesla_release_partial(ctx);
++        if (!synced) return false;
++        if (fits) return launched;
++    }
++    // No unfused work was submitted. Keep the existing r16 fallback.
++    return tesla_fattn_launch_r16(p, batches*p.heads);
++}
++
+ bool tesla_fattn_launch_split(tesla_backend_context &ctx, tesla_fa_decode_params &p,
+                               unsigned planes, unsigned d, const char *kernel) {
+     const unsigned gx = p.fa.nq << p.split_shift;
+@@ -1669,15 +1716,12 @@ static enum ggml_status tesla_graph_compute(ggml_backend_t backend, struct ggml_
+         }
+         g_profile.record(graph, timing, start);
+     }
+-    // r95 P2: do not keep the (up to GGML_TESLA_KQ_STAGE_MB) staging scratch past the graph; later allocations
++    // r95 P2: do not keep the K-quant staging scratch past the graph; later allocations
+     // (KV growth, compute re-reserve) may need it. tesla_compute_nodes has synchronized, so nothing uses it now.
+     // Decode graphs never stage, so token generation does not re-allocate.
+     std::lock_guard<std::mutex> guard(ctx.splitk_mutex);
+     if (ctx.stage_used) {
+-        if (ctx.splitk_partial) tesla::free(ctx.splitk_partial);
+-        ctx.splitk_partial = 0;
+-        ctx.splitk_bytes = 0;
+-        ctx.stage_used = false;
++        tesla_release_partial(ctx);
+     }
+     return status;
+ }
+diff --git a/ggml/src/ggml-tesla/tesla-abi-fattn.h b/ggml/src/ggml-tesla/tesla-abi-fattn.h
+index 96aa3d1..88fa1be 100644
+--- a/ggml/src/ggml-tesla/tesla-abi-fattn.h
++++ b/ggml/src/ggml-tesla/tesla-abi-fattn.h
+@@ -32,4 +32,33 @@ typedef char tesla_check_fa_decode_size[(sizeof(tesla_fa_decode_params) == 144)
+ #define TESLA_FA_DECODE_MAX 4
+ #define TESLA_FA_DECODE_THREADS 128
+ 
++/* Unfused attention and C105C ABI. Scores are dense [batch,head,chunk_row,nk].
++ * first_query indexes the full mask. cached selects nk_valid floats of
++ * dynamic shared memory; for larger rows use the score buffer as workspace. */
++typedef struct {
++    uint64_t scores, mask;
++    tesla_fa_strides ms;
++    uint32_t mask_heads, mask_batches, heads, first_query;
++    uint32_t nk, nk_valid, cached;
++} tesla_fa_rows_params;
++
++typedef struct {
++    uint64_t k, v, k32, vt32;
++    uint32_t nk, nk_pad;
++    uint32_t k_heads, v_heads;
++    uint32_t k_row, k_head, v_row, v_head; /* source byte strides */
++} tesla_fa_convert_params;
++
++typedef struct {
++    uint64_t q, dense;
++    uint32_t row_pitch, head_pitch, rows;
++    float scale;
++} tesla_fa_pack_q_params;
++
++typedef char tesla_check_fa_rows_size[(sizeof(tesla_fa_rows_params) == 56) ? 1 : -1];
++typedef char tesla_check_fa_convert_size[(sizeof(tesla_fa_convert_params) == 64) ? 1 : -1];
++typedef char tesla_check_fa_pack_q_size[(sizeof(tesla_fa_pack_q_params) == 32) ? 1 : -1];
++#define TESLA_FA_SOFTMAX_THREADS 128
++#define TESLA_FA_CACHED_KEYS 3840u /* leaves room for the reduction in 16 KiB shared */
++
+ #endif
+diff --git a/ggml/src/ggml-tesla/tesla-driver.cpp b/ggml/src/ggml-tesla/tesla-driver.cpp
+index 7a07b5c..42595cd 100644
+--- a/ggml/src/ggml-tesla/tesla-driver.cpp
++++ b/ggml/src/ggml-tesla/tesla-driver.cpp
+@@ -436,7 +436,7 @@ bool kernel_zero_local(const char *kernel, int max_regs) {
+ }
+ 
+ bool launch(const char * kernel, unsigned gx, unsigned gy, unsigned bx,
+-            const void * params, size_t params_size) {
++            const void * params, size_t params_size, unsigned shared_bytes) {
+     ensure_current();
+     std::lock_guard<std::mutex> lock(g_mutex);
+     if (!ready()) return false;
+@@ -477,7 +477,7 @@ bool launch(const char * kernel, unsigned gx, unsigned gy, unsigned bx,
+     launch_timing * timing = active_launch_timing;
+     std::chrono::steady_clock::time_point start;
+     if (timing) start = std::chrono::steady_clock::now();
+-    CUresult r = p_cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0, nullptr, kernel_params, nullptr);
++    CUresult r = p_cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, shared_bytes, nullptr, kernel_params, nullptr);
+     if (timing) {
+         const auto end = std::chrono::steady_clock::now();
+         timing->elapsed += end - start;
+diff --git a/ggml/src/ggml-tesla/tesla-driver.h b/ggml/src/ggml-tesla/tesla-driver.h
+index 2f19ddd..53cb203 100644
+--- a/ggml/src/ggml-tesla/tesla-driver.h
++++ b/ggml/src/ggml-tesla/tesla-driver.h
+@@ -54,7 +54,7 @@ struct launch_timing {
+ extern thread_local launch_timing * active_launch_timing;
+ 
+ bool        launch(const char * kernel, unsigned gx, unsigned gy, unsigned bx,
+-                   const void * params, size_t params_size);
++                   const void * params, size_t params_size, unsigned shared_bytes = 0);
+ bool        sync();
+ 
+ // Matrix/embedding source as seen by a kernel. Exceptional views that cut
+diff --git a/ggml/src/ggml-tesla/tesla-kernel-abi.h b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+index 04033b8..c9cf93a 100644
+--- a/ggml/src/ggml-tesla/tesla-kernel-abi.h
++++ b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdint.h>
+ 
+-#define TESLA_ABI_VERSION 25u  /* 24 was the unlanded c101 fast prompt64; 25 adds tesla_fa_prompt64_r16. */
++#define TESLA_ABI_VERSION 27u  /* FA conversion emits unscaled K; scale is part of Q packing. */
+ 
+ typedef struct {
+     uint64_t dense, view;
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+index 3694b50..3a2d687 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+@@ -76,6 +76,96 @@ static __device__ __forceinline__ void fa_stage(float *tile, uint64_t base, unsi
+     }
+ }
+ 
++// C105C measurement kernels. One 128-thread CTA owns the whole score row.
++// The last half-warp reduction uses one partial from each of eight groups.
++template<bool Max>
++static __device__ __forceinline__ float fa_row_reduce(volatile float *work, float *partial, float x) {
++    unsigned t = threadIdx.x, lane = t & 15, group = t >> 4;
++    float v = fa_reduce16(work + group*16, lane, x, Max);
++    if (!lane) partial[group] = v;
++    __syncthreads();
++    if (t < 16)
++        fa_reduce16(work, lane, t < 8 ? partial[t] : (Max ? -INFINITY : 0.0f), Max);
++    __syncthreads();
++    v = work[0];
++    __syncthreads();  // every warp has consumed the result before work is reused
++    return v;
++}
++
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_softmax_rows(tesla_fa_rows_params p) {
++    extern __shared__ float cached_scores[];
++    __shared__ volatile float work[TESLA_FA_SOFTMAX_THREADS];
++    __shared__ float partial[TESLA_FA_SOFTMAX_THREADS/16];
++    __shared__ unsigned mask_offset;
++    unsigned t = threadIdx.x, plane = blockIdx.y, q = blockIdx.x;
++    float *row = (float *)p.scores + (plane*gridDim.x + q)*p.nk;
++    if (p.mask) {
++        if (!t) {
++            unsigned h = plane % p.heads, b = plane / p.heads;
++            mask_offset = (h % p.mask_heads)*p.ms.head + (b % p.mask_batches)*p.ms.batch
++                        + (p.first_query + q)*p.ms.row;
++        }
++        __syncthreads();
++    }
++    float top = -INFINITY;
++    for (unsigned k = t; k < p.nk_valid; k += TESLA_FA_SOFTMAX_THREADS) {
++        float s = row[k];
++        if (p.mask) {
++            float bias = fa_bias(p.mask + (mask_offset + k*2u));
++            s = bias == -INFINITY ? -INFINITY : s + bias;
++        }
++        if (p.cached) cached_scores[k] = s;
++        else row[k] = s;
++        top = fmaxf(top, s);
++    }
++    top = fa_row_reduce<true>(work, partial, top);
++    float sum = 0.0f;
++    for (unsigned k = t; k < p.nk_valid; k += TESLA_FA_SOFTMAX_THREADS) {
++        float s = p.cached ? cached_scores[k] : row[k];
++        float w = s == -INFINITY ? 0.0f : __expf(s - top);
++        if (p.cached) cached_scores[k] = w;
++        else row[k] = w;
++        sum += w;
++    }
++    sum = fa_row_reduce<false>(work, partial, sum);
++    float inv = sum == 0.0f ? 0.0f : 1.0f / sum;
++    for (unsigned k = t; k < p.nk; k += TESLA_FA_SOFTMAX_THREADS)
++        row[k] = k < p.nk_valid ? (p.cached ? cached_scores[k] : row[k])*inv : 0.0f;
++}
++
++// Grid (4 tiles across 64 channels per 16 keys, heads), block (256).
++// The half-warp's contiguous 16 lanes own channels on input/K output
++// and keys on V output. The 17-float pitch skews the transposed reads.
++extern "C" __global__ __launch_bounds__(256, 1) void tesla_fa_convert_kv(tesla_fa_convert_params p) {
++    __shared__ float tile[16][17];
++    unsigned lane = threadIdx.x & 15, r = threadIdx.x >> 4;
++    unsigned key0 = (blockIdx.x >> 2)*16, c0 = (blockIdx.x & 3)*16;
++    unsigned key = key0 + r, c = c0 + lane, h = blockIdx.y;
++    float k = 0.0f, v = 0.0f;
++    if (h < p.k_heads) {
++        if (key < p.nk) {
++            unsigned off = h*p.k_head + key*p.k_row + c*2;
++            k = tesla_half_to_float(*(const unsigned short *)(p.k + off));
++        }
++        ((float *)p.k32)[(h*p.nk_pad + key)*64 + c] = k;
++    }
++    if (h >= p.v_heads) return; // uniform across the CTA
++    if (key < p.nk) {
++        unsigned off = h*p.v_head + key*p.v_row + c*2;
++        v = tesla_half_to_float(*(const unsigned short *)(p.v + off));
++    }
++    tile[r][lane] = v;
++    __syncthreads();
++    ((float *)p.vt32)[(h*64 + c0 + r)*p.nk_pad + key0 + lane] = tile[lane][r];
++}
++
++// Four complete head-64 rows per CTA. Chunk rows are a multiple of 32.
++extern "C" __global__ __launch_bounds__(256, 1) void tesla_fa_pack_q(tesla_fa_pack_q_params p) {
++    const unsigned row = blockIdx.x*4 + threadIdx.x/64, c = threadIdx.x%64, h = blockIdx.y;
++    const unsigned offset = h*p.head_pitch + row*p.row_pitch + c*4;
++    ((float *)p.dense)[(h*p.rows + row)*64 + c] = fa_read_q(p.q + offset)*p.scale;
++}
++
+ template <int d, int rows>
+ static __device__ __forceinline__ void fa_prompt(const tesla_fattn_params &p) {
+     const int width = d < 64 ? d : 64;
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-mm.cu b/ggml/src/ggml-tesla/tesla-kernels-mm.cu
+index 6cee8bc..fba1860 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-mm.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-mm.cu
+@@ -621,3 +621,111 @@ extern "C" __global__ __launch_bounds__(128, 2) void tesla_mul_mat_q8_0_rb64x8(t
+ extern "C" __global__ __launch_bounds__(128, 2) void tesla_mul_mat_q4_0_rb64x8(tesla_mul_mat_params p) {
+     tesla_gemm_rb<1,64,8,128,1,64>(&p);
+ }
++
++// C105: a half-warp loads one row of 16 adjacent float2s. For each
++// K pair, lay out all the even values, then all the odd values. Skew
++// successive pairs by one bank so the transpose stores are conflict-free.
++template<int Threads, int Rows, bool HalfPanel>
++static __device__ __forceinline__ void sgemm_stage(float *tile, tesla_mm_addr_t base,
++                                                   unsigned pitch) {
++    const unsigned t = q8_t128_tid();
++    const unsigned lane = t & 15, first = t >> 4;
++    base += first*pitch + lane*sizeof(float2);
++    float *dst = tile + lane*(2*Rows+1) + first;
++    #pragma unroll 2
++    for (int r = 0; r < Rows; r += Threads/16) {
++        // A 64-bit load through float2 went to local memory on CUDA 6.5
++        // (ld.u64 + split); the explicit v2 load keeps both halves in registers.
++        unsigned v0 = 0u, v1 = 0u;
++        if (!HalfPanel || lane < 8)
++            asm volatile("ld.global.v2.u32 {%0,%1}, [%2];"
++                : "=r"(v0), "=r"(v1) : "l"((uint64_t)(base + r*pitch)));
++        dst[r] = __int_as_float(v0);
++        dst[r+Rows] = __int_as_float(v1);
++    }
++}
++
++struct sgemm_workspace {
++    float sa[16*129], sb[16*65];
++    volatile tesla_mm_addr_t a_base, b_base, c_base;
++};
++
++template<int Threads, bool MaskedPV>
++static __device__ __forceinline__ void sgemm_tn(const tesla_mul_mat_params &p, sgemm_workspace &w) {
++    enum { Cols = 512 / Threads };
++    if (threadIdx.x == 0) {
++        const unsigned tiles_n = (unsigned)p.ncols_dst / 32;
++        const unsigned m = blockIdx.x * 64u, n = (blockIdx.y % tiles_n) * 32u;
++        const unsigned batch = blockIdx.y / tiles_n;
++        w.a_base = (tesla_mm_addr_t)p.src0 + batch*(tesla_mm_addr_t)p.nb02 + m*(unsigned)p.nb01;
++        w.b_base = (tesla_mm_addr_t)p.src1 + batch*(tesla_mm_addr_t)p.nb12 + n*(unsigned)p.nb11;
++        w.c_base = (tesla_mm_addr_t)p.dst + batch*(tesla_mm_addr_t)p.nb2 + n*(unsigned)p.nb1 + m*4u;
++    }
++    __syncthreads();
++    float acc[4][Cols];
++    #pragma unroll
++    for (int m = 0; m < 4; ++m) {
++        #pragma unroll
++        for (int j = 0; j < Cols; ++j) acc[m][j] = 0.0f;
++    }
++    for (unsigned k = 0; k < (unsigned)p.ncols_k; k += 32) {
++        if (k + 32 <= (unsigned)p.ncols_k) {
++            sgemm_stage<Threads,64,false>(w.sa, w.a_base + k*4u, (unsigned)p.nb01);
++            sgemm_stage<Threads,32,false>(w.sb, w.b_base + k*4u, (unsigned)p.nb11);
++        } else {
++            sgemm_stage<Threads,64,true>(w.sa, w.a_base + k*4u, (unsigned)p.nb01);
++            sgemm_stage<Threads,32,true>(w.sb, w.b_base + k*4u, (unsigned)p.nb11);
++        }
++        __syncthreads();
++        const unsigned t = q8_t128_tid(), row = t & 15, col = (t >> 4)*Cols;
++        #pragma unroll 4
++        for (int pair = 0; pair < 16; ++pair) {
++            #pragma unroll
++            for (int odd = 0; odd < 2; ++odd) {
++                const float *a = w.sa + pair*129 + odd*64 + row;
++                const float *b = w.sb + pair*65 + odd*32 + col;
++                #pragma unroll
++                for (int j = 0; j < Cols; ++j) {
++                    const float x = b[j];
++                    // A zero weight contributes nothing even when V is not finite (fa_prompt rule).
++                    #pragma unroll
++                    for (int m = 0; m < 4; ++m) {
++                        const float y = a[m*16];
++                        acc[m][j] += (MaskedPV && x == 0.0f) ? 0.0f : y*x;
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++    const unsigned t = q8_t128_tid(), col = (t >> 4)*Cols;
++    const tesla_mm_addr_t dst = w.c_base + (t & 15)*4u + col*(unsigned)p.nb1;
++    #pragma unroll
++    for (int j = 0; j < Cols; ++j) {
++        float *out = (float *)(unsigned long long)(dst + j*(unsigned)p.nb1);
++        #pragma unroll
++        for (int m = 0; m < 4; ++m) out[m*16] = acc[m][j];
++    }
++}
++
++// Used only between untimed padded checks. Leave quiet NaNs throughout
++// the shared allocation, including the addresses of both SGEMM tiles.
++extern "C" __global__ void tesla_c105_poison_shared() {
++    __shared__ volatile unsigned words[3840];
++    for (unsigned i = threadIdx.x; i < 3840; i += blockDim.x) words[i] = 0x7fc00000u;
++}
++
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_sgemm_tn_64x32(tesla_mul_mat_params p) {
++    __shared__ sgemm_workspace w;
++    sgemm_tn<128,false>(p, w);
++}
++extern "C" __global__ __launch_bounds__(256, 1) void tesla_sgemm_tn_64x32t256(tesla_mul_mat_params p) {
++    __shared__ sgemm_workspace w;
++    sgemm_tn<256,false>(p, w);
++}
++// Masked PV skips zero weights like fa_prompt. A separate entry: both variants
++// in one kernel compiled to 32 B of local memory on CUDA 6.5.
++extern "C" __global__ __launch_bounds__(256, 1) void tesla_sgemm_tn_64x32t256_mpv(tesla_mul_mat_params p) {
++    __shared__ sgemm_workspace w;
++    sgemm_tn<256,true>(p, w);
++}
+diff --git a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+index 37771ba..738ae7b 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+@@ -1,8 +1,11 @@
+ #include "ggml.h"
+ #include "ggml-backend.h"
++#include "ggml-impl.h"
+ #include "tesla-abi-fattn.h"
++#include "tesla-kernel-abi.h"
+ #include "tesla-driver.h"
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+@@ -101,9 +104,237 @@ static tesla_fa_strides fa_strides(const ggml_tensor * t) {
+ }
+ 
+ struct tesla_backend_context;
++bool tesla_fattn_reserve_and_launch(tesla_backend_context &ctx, const tesla_fattn_params &p,
++                                    unsigned batches);
+ bool tesla_fattn_launch_split(tesla_backend_context &ctx, tesla_fa_decode_params &p,
+                               unsigned planes, unsigned d, const char *kernel);
+ 
++bool tesla_fattn_launch_r16(const tesla_fattn_params &p, unsigned planes) {
++    const bool ok = tesla::launch("tesla_fa_prompt64_r16", (p.nq+15)/16, planes, 256, &p, sizeof(p));
++    if (ok && std::getenv("GGML_TESLA_FA_LOG")) GGML_LOG_INFO("ggml-tesla: FA64 r16 submitted\n");
++    return ok;
++}
++
++static const uint64_t FA_SCRATCH_CAP = 27u * 1024u * 1024u;
++static const unsigned FA_ROW_BYTES = 64u * sizeof(float);
++static const char * const FA_SGEMM = "tesla_sgemm_tn_64x32t256";
++static const char * const FA_SGEMM_MPV = "tesla_sgemm_tn_64x32t256_mpv";
++
++static bool fa_unfused_enabled() {
++    const char *setting = std::getenv("GGML_TESLA_FA_UNFUSED");
++    return (!setting || std::strcmp(setting, "0") != 0) &&
++        tesla::kernel_zero_local(FA_SGEMM, 32) &&
++        tesla::kernel_zero_local(FA_SGEMM_MPV, 32) &&
++        tesla::kernel_zero_local("tesla_fa_convert_kv", 32) &&
++        tesla::kernel_zero_local("tesla_fa_pack_q", 32) &&
++        tesla::kernel_zero_local("tesla_fa_softmax_rows", 32);
++}
++
++static bool fa_pack_q(const tesla_fattn_params &p) {
++    return p.scale != 1.0f || ((p.q | p.qs.row | p.qs.head | p.qs.batch) & 7u) != 0;
++}
++
++static unsigned fa_padded_keys(unsigned nk) { return (nk + 63u) & ~63u; }
++
++// Host sizing entry point also used by the standalone backend-linked pressure test.
++GGML_BACKEND_API uint64_t tesla_fattn_scratch_bytes(unsigned nk, unsigned heads, unsigned rows,
++                                                    unsigned k_repeat, unsigned v_repeat, bool repair) {
++    const uint64_t pad = fa_padded_keys(nk);
++    const uint64_t kv = pad * FA_ROW_BYTES * (heads/k_repeat + heads/v_repeat);
++    const uint64_t per_row = (pad * sizeof(float) + (repair ? FA_ROW_BYTES : 0)) * heads;
++    return kv + rows*per_row;
++}
++
++// One unit contains whole repeat blocks for both GEMMs, including unequal K/V repeats.
++static unsigned fa_head_unit(const tesla_fattn_params &p) {
++    unsigned a = p.k_head_repeat, b = p.v_head_repeat;
++    while (b) {
++        const unsigned remainder = a % b;
++        a = b;
++        b = remainder;
++    }
++    return (p.k_head_repeat / a) * p.v_head_repeat;
++}
++
++GGML_BACKEND_API size_t tesla_fattn_plan(const tesla_fattn_params &p, size_t budget, unsigned &group_heads, unsigned &chunk) {
++    const unsigned unit = fa_head_unit(p);
++    const unsigned units = p.heads / unit;
++    const bool repair = fa_pack_q(p) || (p.dst & 3u);
++    const uint64_t limit = std::min<uint64_t>(budget, FA_SCRATCH_CAP);
++    size_t bytes = 0;
++    unsigned best_ctas = 0, best_qualifying_rows = 0;
++    uint64_t best_launches = 0;
++    group_heads = chunk = 0;
++    for (unsigned rows = 32; rows <= std::min(p.nq, 256u); rows += 32) {
++        const uint64_t unit_bytes = tesla_fattn_scratch_bytes(p.nk, unit, rows, p.k_head_repeat, p.v_head_repeat, repair);
++        const unsigned y_limit = 65535u / (rows/32);
++        if (p.k_head_repeat > y_limit || p.v_head_repeat > y_limit) continue;
++        unsigned fit = unsigned(std::min<uint64_t>(units, limit/unit_bytes));
++        if (p.k_head_repeat == 1 || p.v_head_repeat == 1) fit = std::min(fit, y_limit/unit);
++        if (!fit) continue;
++        // For MHA PV, the fewest balanced groups maximize the smallest group
++        // and minimize submissions. Repeated V always submits one PV per V
++        // head per chunk, so a single unit wins the scratch tie-break.
++        const unsigned groups = p.v_head_repeat == 1 ? (units + fit - 1)/fit : units;
++        const unsigned width = (units + groups - 1)/groups;
++        const unsigned pv_heads = p.v_head_repeat == 1 ? (units/groups)*unit : p.v_head_repeat;
++        const unsigned chunks = (p.nq + rows - 1)/rows;
++        const unsigned last_rows = p.nq - (chunks-1)*rows;
++        const unsigned min_ctas = ((last_rows+31)/32)*pv_heads;
++        const uint64_t launches = uint64_t(chunks)*(p.v_head_repeat == 1 ? groups : p.heads/p.v_head_repeat);
++        const size_t scratch = size_t(width*unit_bytes);
++        // Maximize the minimum PV grid up to 32 CTAs. Once qualified,
++        // maximize chunk length. Break ties by PV launches, then scratch.
++        const unsigned ctas = std::min(min_ctas, 32u);
++        const unsigned qualifying_rows = min_ctas >= 32 ? rows : 0;
++        if (ctas < best_ctas) continue;
++        if (ctas == best_ctas) {
++            if (qualifying_rows < best_qualifying_rows) continue;
++            if (qualifying_rows == best_qualifying_rows &&
++                (launches > best_launches || (launches == best_launches && scratch >= bytes))) continue;
++        }
++        best_ctas = ctas;
++        best_qualifying_rows = qualifying_rows;
++        best_launches = launches;
++        group_heads = width*unit; chunk = rows;
++        bytes = scratch;
++    }
++    return bytes;
++}
++
++// Dense PV output is [head,query,component]. Scatter into an unaligned ggml result.
++static bool fa_scatter_rows(uint64_t dense, uint64_t view, unsigned rows, unsigned heads, unsigned out_pitch) {
++    tesla_byte_rows_params copy = {};
++    copy.dense = dense;
++    copy.view = view;
++    copy.width = FA_ROW_BYTES;
++    copy.rows = rows*heads;
++    copy.extent[0] = rows; copy.extent[1] = heads; copy.extent[2] = 1;
++    copy.pitch[0] = out_pitch; copy.pitch[1] = FA_ROW_BYTES;
++    copy.scatter = 1;
++    return tesla::launch("tesla_copy_byte_rows", 2, std::min(copy.rows, 65535u), 128, &copy, sizeof(copy));
++}
++
++// A measured SGEMM batch walks equally spaced A, B and C planes. With GQA,
++// submit each group with A stride zero, leaving B and C in query-head order.
++static bool fa_gemm(const char *kernel, tesla_mul_mat_params mm, unsigned heads, unsigned repeat) {
++    const unsigned count = repeat == 1 ? heads : repeat;
++    const uint64_t plane = mm.nb02;
++    if (repeat > 1) mm.nb02 = 0;
++    for (unsigned h = 0; h < heads; h += count) {
++        if (!tesla::launch(kernel, mm.nrows/64, count*(mm.ncols_dst/32), 256, &mm, sizeof(mm))) return false;
++        mm.src0 += plane;
++        mm.src1 += count*mm.nb12;
++        mm.dst += count*mm.nb2;
++    }
++    return true;
++}
++
++// The existing softmax ABI numbers heads from zero. If a group starts partway
++// through a broadcast mask cycle, consume its suffix, then resume at mask head zero.
++static bool fa_softmax_group(tesla_fa_rows_params sm, unsigned first_head, unsigned rows) {
++    const unsigned shared = sm.cached ? sm.nk_valid*sizeof(float) : 0;
++    const uint64_t mask = sm.mask;
++    unsigned offset = mask ? first_head % sm.mask_heads : 0;
++    unsigned left = sm.heads;
++    while (left) {
++        const unsigned count = offset ? std::min(left, sm.mask_heads-offset) : left;
++        sm.mask = mask + offset*sm.ms.head;
++        if (!tesla::launch("tesla_fa_softmax_rows", rows, count, TESLA_FA_SOFTMAX_THREADS,
++                           &sm, sizeof(sm), shared)) return false;
++        left -= count;
++        sm.scores += count*rows*sm.nk*sizeof(float);
++        offset = 0;
++    }
++    return true;
++}
++
++static bool fa_launch_group(const tesla_fattn_params &p, unsigned batches, unsigned first_head,
++                            unsigned heads, unsigned chunk, uint64_t scratch) {
++    tesla_fa_convert_params cv = {};
++    cv.nk = p.nk; cv.nk_pad = fa_padded_keys(p.nk);
++    cv.k_heads = heads/p.k_head_repeat; cv.v_heads = heads/p.v_head_repeat;
++    cv.k_row = p.ks.row; cv.k_head = p.ks.head;
++    cv.v_row = p.vs.row; cv.v_head = p.vs.head;
++    const unsigned plane = cv.nk_pad * FA_ROW_BYTES;
++    cv.k32 = scratch;
++    cv.vt32 = cv.k32 + plane*cv.k_heads;
++
++    tesla_fa_rows_params sm = {};
++    sm.scores = cv.vt32 + plane*cv.v_heads;
++    sm.nk = cv.nk_pad; sm.nk_valid = p.nk; sm.cached = p.nk <= TESLA_FA_CACHED_KEYS;
++    sm.heads = heads; sm.mask_heads = p.mask_heads; sm.mask_batches = 1;
++    sm.ms = p.ms;
++    const unsigned score_pitch = sm.nk*sizeof(float);
++    const uint64_t aligned = sm.scores + chunk*heads*score_pitch;
++    const bool pack_q = fa_pack_q(p), scatter = (p.dst & 3u) != 0;
++
++    tesla_mul_mat_params qk = {}, pv = {};
++    qk.src0 = cv.k32; qk.dst = sm.scores;
++    qk.nrows = cv.nk_pad; qk.ncols_k = 64;
++    qk.nb01 = FA_ROW_BYTES; qk.nb02 = plane; qk.nb1 = score_pitch;
++    pv.src0 = cv.vt32; pv.src1 = sm.scores;
++    pv.nrows = 64; pv.ncols_k = cv.nk_pad;
++    pv.nb01 = pv.nb11 = score_pitch; pv.nb02 = plane;
++
++    for (unsigned b = 0; b < batches; ++b) {
++        uint64_t k = p.k + (b/p.k_batch_repeat)*p.ks.batch + (first_head/p.k_head_repeat)*p.ks.head;
++        uint64_t v = p.v + (b/p.v_batch_repeat)*p.vs.batch + (first_head/p.v_head_repeat)*p.vs.head;
++        if (b == 0 || cv.k != k || cv.v != v) {
++            cv.k = k; cv.v = v;
++            if (!tesla::launch("tesla_fa_convert_kv", cv.nk_pad/4, std::max(cv.k_heads, cv.v_heads),
++                               256, &cv, sizeof(cv))) return false;
++        }
++        if (p.mask) sm.mask = p.mask + (b % p.mask_batches)*p.ms.batch;
++        for (unsigned done = 0; done < p.nq; ) {
++            const unsigned end = std::min(done + chunk, p.nq);
++            const unsigned rows = (end - done + 31u) & ~31u;
++            const unsigned first = end - rows; // final tile overlaps at most 31 previously written queries
++            const uint64_t q = p.q + b*p.qs.batch + first*p.qs.row + first_head*p.qs.head;
++            const unsigned out_pitch = p.heads*FA_ROW_BYTES;
++            const uint64_t dst = p.dst + (b*p.nq + first)*out_pitch + first_head*FA_ROW_BYTES;
++            if (pack_q) {
++                tesla_fa_pack_q_params pack = {q, aligned, p.qs.row, p.qs.head, rows, p.scale};
++                if (!tesla::launch("tesla_fa_pack_q", rows/4, heads, 256, &pack, sizeof(pack))) return false;
++            }
++            qk.src1 = pack_q ? aligned : q;
++            qk.nb11 = pack_q ? FA_ROW_BYTES : p.qs.row;
++            qk.nb12 = pack_q ? rows*FA_ROW_BYTES : p.qs.head;
++            qk.ncols_dst = pv.ncols_dst = rows;
++            qk.nb2 = pv.nb12 = rows*score_pitch;
++            if (!fa_gemm(FA_SGEMM, qk, heads, p.k_head_repeat)) return false;
++            sm.first_query = first;
++            if (!fa_softmax_group(sm, first_head, rows)) return false;
++            pv.dst = scatter ? aligned : dst;
++            pv.nb1 = scatter ? FA_ROW_BYTES : out_pitch;
++            pv.nb2 = scatter ? rows*FA_ROW_BYTES : FA_ROW_BYTES;
++            if (!fa_gemm(FA_SGEMM_MPV, pv, heads, p.v_head_repeat)) return false;
++            if (scatter && !fa_scatter_rows(aligned, dst, rows, heads, out_pitch)) return false;
++            done = end;
++        }
++    }
++    return true;
++}
++
++bool tesla_fattn_launch_unfused(const tesla_fattn_params &p, unsigned batches, unsigned group_heads,
++                                unsigned chunk, uint64_t scratch) {
++    const unsigned unit = fa_head_unit(p);
++    const unsigned groups = (p.heads + group_heads - 1)/group_heads;
++    const unsigned smaller_groups = (groups*group_heads - p.heads)/unit;
++    unsigned last_heads = 0;
++    for (unsigned g = 0, first = 0; g < groups; ++g) {
++        const unsigned heads = g < groups-smaller_groups ? group_heads : group_heads-unit;
++        if (!fa_launch_group(p, batches, first, heads, chunk, scratch)) return false;
++        last_heads = heads;
++        first += heads;
++    }
++    if (std::getenv("GGML_TESLA_FA_LOG")) {
++        GGML_LOG_INFO("ggml-tesla: FA64 final group heads=%u nominal=%u\n", last_heads, group_heads);
++        GGML_LOG_INFO("ggml-tesla: FA64 unfused submitted\n");
++    }
++    return true;
++}
++
+ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op) {
+     if (!tesla_fattn_supported(op)) return false;
+     const ggml_tensor * q = op->src[0], * k = op->src[1], * v = op->src[2], * m = op->src[3];
+@@ -139,6 +370,10 @@ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op) {
+     }();
+     // A half-warp reads one sector: 16 words at d=32, 16 word pairs otherwise.
+     const unsigned d = unsigned(q->ne[0]);
++    if (d == 64 && rows == 16 && p.nq >= 64) {
++        static const bool enabled = fa_unfused_enabled();
++        if (enabled) return tesla_fattn_reserve_and_launch(ctx, p, unsigned(q->ne[3]));
++    }
+     const unsigned sector_bytes = d == 32 ? 64 : 128;
+     const uint64_t kv_alignment = p.k | p.v | p.ks.row | p.ks.head | p.ks.batch |
+                                   p.vs.row | p.vs.head | p.vs.batch;
+@@ -163,10 +398,11 @@ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op) {
+         if (dp.split_shift) return tesla_fattn_launch_split(ctx, dp, planes, d, fast);
+         return tesla::launch(fast, p.nq, planes, TESLA_FA_DECODE_THREADS, &dp, sizeof(dp));
+     }
++    if (d == 64 && rows == 16) return tesla_fattn_launch_r16(p, planes);
+     const char *kernel;
+     switch (d) {
+         case 32: kernel = decode ? "tesla_fa_decode32" : "tesla_fa_prompt32"; break;
+-        case 64: kernel = decode ? "tesla_fa_decode64" : (rows == 16 ? "tesla_fa_prompt64_r16" : "tesla_fa_prompt64"); break;
++        case 64: kernel = decode ? "tesla_fa_decode64" : "tesla_fa_prompt64"; break;
+         default: kernel = decode ? "tesla_fa_decode128" : "tesla_fa_prompt128"; break;
+     }
+     return tesla::launch(kernel, (p.nq + rows - 1) / rows, planes,
+diff --git a/ggml/src/ggml-tesla/test/test_c105.h b/ggml/src/ggml-tesla/test/test_c105.h
+new file mode 100644
+index 0000000..0a57afe
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_c105.h
+@@ -0,0 +1,159 @@
++/* Standalone F32 TN measurement for sm_11. Included by test_mm.c. */
++typedef struct CUevent_st *c105_event;
++static CUresult (*c105_create)(c105_event *, unsigned);
++static CUresult (*c105_record)(c105_event, void *);
++static CUresult (*c105_sync)(c105_event);
++static CUresult (*c105_elapsed)(float *, c105_event, c105_event);
++static CUresult (*c105_destroy)(c105_event);
++
++struct c105_shape {
++    int m, n, k, batches, padded;
++    const char *timing_label;
++};
++
++static int c105_launch(CUfunction fn, unsigned threads, tesla_mul_mat_params *p,
++                       int batches, int timed, c105_event start, c105_event stop, float *ms) {
++    void *args[] = {p};
++    const unsigned gx = p->nrows/64, gy = (p->ncols_dst/32)*batches;
++    if (timed) {
++        for (int i = 0; i < 3; ++i)
++            CHECK(pLaunchKernel(fn, gx, gy, 1, threads, 1, 1, 0, NULL, args, NULL));
++        CHECK(c105_record(start, NULL));
++    }
++    const int reps = timed ? 10 : 1;
++    for (int i = 0; i < reps; ++i)
++        CHECK(pLaunchKernel(fn, gx, gy, 1, threads, 1, 1, 0, NULL, args, NULL));
++    if (timed) {
++        CHECK(c105_record(stop, NULL));
++        CHECK(c105_sync(stop));
++        CHECK(c105_elapsed(ms, start, stop));
++        *ms /= reps;
++        if (!isfinite(*ms) || *ms <= 0) {
++            fprintf(stderr, "C105 invalid CUDA event duration %.8g ms\n", *ms);
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static int c105_pass(CUfunction fn, const char *name, unsigned threads, struct c105_shape s,
++                     c105_event start, c105_event stop, uint32_t seed, float *ms, double *maxrel) {
++    // Host strides in floats. Each padded pitch and batch gap is independently observable.
++    const int lda = s.k+4*s.padded, ldb = s.k+8*s.padded, ldc = s.m+12*s.padded;
++    const int sa = s.m*lda+12*s.padded, sb = s.n*ldb+4*s.padded, sc = s.n*ldc+8*s.padded;
++    const size_t na = (size_t)s.batches*sa, nb = (size_t)s.batches*sb, nc = (size_t)s.batches*sc;
++    float *a = malloc(na*sizeof(*a)), *b = malloc(nb*sizeof(*b)), *c = malloc(nc*sizeof(*c));
++    CUdeviceptr da = 0, db = 0, dc = 0;
++    int failed = 1;
++    if (!a || !b || !c) { fprintf(stderr, "C105 host allocation failed\n"); goto cleanup; }
++    for (size_t i = 0; i < na; ++i) a[i] = NAN;
++    for (size_t i = 0; i < nb; ++i) b[i] = NAN;
++    const float guard = -1.0e30f;
++    for (size_t i = 0; i < nc; ++i) c[i] = guard;
++    // Mixed signs, with three positive terms per negative (up to a row sign).
++    // This keeps |reference| away from zero for a true per-element relative error.
++    rng_state = seed;
++    for (int h = 0; h < s.batches; ++h) {
++        for (int m = 0; m < s.m; ++m) for (int k = 0; k < s.k; ++k)
++            a[h*sa+m*lda+k] = (((m & 1) ^ (k % 4 == 0)) ? -1.f : 1.f)*(1.f+random_weight());
++        for (int n = 0; n < s.n; ++n) for (int k = 0; k < s.k; ++k)
++            b[h*sb+n*ldb+k] = ((n & 1) ? -1.f : 1.f)*(1.f+random_weight());
++    }
++
++#define C105_TRY(call) do { CUresult rc = (call); if (rc) { \
++    fprintf(stderr, "C105 %s failed: %d\n", #call, rc); goto cleanup; } } while (0)
++    C105_TRY(pMemAlloc(&da, na*sizeof(*a)));
++    C105_TRY(pMemAlloc(&db, nb*sizeof(*b)));
++    C105_TRY(pMemAlloc(&dc, nc*sizeof(*c)));
++    C105_TRY(pMemcpyHtoD(da, a, na*sizeof(*a)));
++    C105_TRY(pMemcpyHtoD(db, b, nb*sizeof(*b)));
++    C105_TRY(pMemcpyHtoD(dc, c, nc*sizeof(*c)));
++    tesla_mul_mat_params p = {0};
++    p.src0 = da; p.src1 = db; p.dst = dc;
++    p.nrows = s.m; p.ncols_dst = s.n; p.ncols_k = s.k;
++    p.nb01 = lda*4; p.nb11 = ldb*4; p.nb1 = ldc*4;
++    p.nb02 = sa*4; p.nb12 = sb*4; p.nb2 = sc*4;
++    if (c105_launch(fn, threads, &p, s.batches, s.timing_label != NULL, start, stop, ms)) goto cleanup;
++    C105_TRY(pMemcpyDtoH(c, dc, nc*sizeof(*c)));
++#undef C105_TRY
++
++    double worst = 0;
++    size_t worst_index = 0;
++    for (int h = 0; h < s.batches; ++h) for (int i = 0; i < sc; ++i) {
++        const int n = i/ldc, m = i%ldc;
++        const size_t index = (size_t)h*sc+i;
++        if (n >= s.n || m >= s.m) {
++            if (c[index] == guard) continue;
++            fprintf(stderr, "C105 %s overwrote C padding at %zu\n", name, index);
++            goto cleanup;
++        }
++        double ref = 0;
++        for (int k = 0; k < s.k; ++k)
++            ref += (double)a[h*sa+m*lda+k]*b[h*sb+n*ldb+k];
++        const double rel = isfinite(c[index]) ? fabs(c[index]-ref)/fabs(ref) : INFINITY;
++        if (rel > worst) { worst = rel; worst_index = index; }
++    }
++    if (worst > *maxrel) *maxrel = worst;
++    failed = worst > 1e-4;
++    if (failed) fprintf(stderr, "C105 %s maxrel %.8g at C[%zu]\n", name, worst, worst_index);
++cleanup:
++    if (dc) pMemFree(dc);
++    if (db) pMemFree(db);
++    if (da) pMemFree(da);
++    free(c); free(b); free(a);
++    return failed;
++}
++
++static int c105_case(CUfunction fn, CUfunction poison, const char *name, unsigned threads,
++                     struct c105_shape s, c105_event start, c105_event stop) {
++    float ms = 0;
++    double worst = 0;
++    int failed = c105_pass(fn, name, threads, s, start, stop, 0x6d2b79f5u, &ms, &worst);
++    if (s.padded) {
++        // Same stream as SGEMM. Many one-CTA-per-SM blocks dirty the shared banks.
++        CHECK(pLaunchKernel(poison, 128, 1, 1, threads, 1, 1, 0, NULL, NULL, NULL));
++        failed |= c105_pass(fn, name, threads, s, start, stop, 0x9e3779b9u, &ms, &worst);
++    }
++    if (s.timing_label) {
++        if (ms <= 0 || !isfinite(ms)) return 1;
++        const double gflops = 2.0*s.m*s.n*s.k*s.batches/(ms*1.0e6);
++        printf("C105 %s %s ms_per_call=%.6f gflops=%.4f maxrel=%.8g\n",
++               name, s.timing_label, ms, gflops, worst);
++    } else {
++        printf("C105 CHECK %s M=%d N=%d K=%d batch=%d maxrel=%.8g\n",
++               name, s.m, s.n, s.k, s.batches, worst);
++    }
++    return failed;
++}
++
++static int c105_run(CUmodule mod) {
++    static const struct { const char *name; unsigned threads; } variants[] = {
++        {"tesla_sgemm_tn_64x32", 128}, {"tesla_sgemm_tn_64x32t256", 256}
++    };
++    static const struct c105_shape shapes[] = {
++        {64,32,16,1,1,NULL}, {128,64,48,2,0,NULL}, {192,96,80,2,1,NULL},
++        {1536,256,64,12,0,"QK"}, {64,256,1536,12,0,"PV"}
++    };
++    LOAD(pFuncGetAttribute, "cuFuncGetAttribute");
++    LOAD(c105_create, "cuEventCreate"); LOAD(c105_destroy, "cuEventDestroy_v2");
++    LOAD(c105_record, "cuEventRecord"); LOAD(c105_sync, "cuEventSynchronize");
++    LOAD(c105_elapsed, "cuEventElapsedTime");
++    CUfunction poison;
++    CHECK(pModuleGetFunction(&poison, mod, "tesla_c105_poison_shared"));
++    c105_event start, stop;
++    CHECK(c105_create(&start, 0)); CHECK(c105_create(&stop, 0));
++    int failed = 0;
++    for (size_t v = 0; v < sizeof(variants)/sizeof(*variants); ++v) {
++        const char *name = variants[v].name;
++        CUfunction fn;
++        int regs, local;
++        CHECK(pModuleGetFunction(&fn, mod, name));
++        CHECK(pFuncGetAttribute(&regs, 4, fn)); CHECK(pFuncGetAttribute(&local, 3, fn));
++        printf("C105 RESOURCE %s registers=%d local_bytes=%d\n", name, regs, local);
++        if (regs <= 0 || regs > 32 || local != 0) { failed = 1; continue; }
++        for (size_t i = 0; i < sizeof(shapes)/sizeof(*shapes); ++i)
++            failed |= c105_case(fn, poison, name, variants[v].threads, shapes[i], start, stop);
++    }
++    CHECK(c105_destroy(stop)); CHECK(c105_destroy(start));
++    return failed;
++}
+diff --git a/ggml/src/ggml-tesla/test/test_c105c.h b/ggml/src/ggml-tesla/test/test_c105c.h
+new file mode 100644
+index 0000000..a115aca
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_c105c.h
+@@ -0,0 +1,216 @@
++/* Standalone head-64 attention measurements. Included after test_c105.h. */
++#include "tesla-abi-fattn.h"
++
++#define C105C_TRY(call) do { int rc_ = (call); if (rc_) { \
++    fprintf(stderr, "C105C %s failed: %d\n", #call, rc_); goto cleanup; } } while (0)
++
++struct c105c_kernel {
++    const char *name;
++    CUfunction fn;
++    unsigned threads;
++    c105_event start, stop;
++};
++
++/* In-place softmax needs fresh logits for each sample. Keep the restore
++ * outside each event pair. Both event records and the kernel use stream 0. */
++static int c105c_launch(const struct c105c_kernel *kernel, void *params,
++                        unsigned gx, unsigned gy, unsigned shared, int timed,
++                        CUdeviceptr dst, const float *restore, size_t size, double bytes) {
++    void *args[] = {params};
++    double total_ms = 0;
++    for (int i = timed ? -3 : 0; i < (timed ? 10 : 1); ++i) {
++        if (restore) CHECK(pMemcpyHtoD(dst, restore, size));
++        if (timed && i >= 0) CHECK(c105_record(kernel->start, NULL));
++        CHECK(pLaunchKernel(kernel->fn, gx, gy, 1, kernel->threads, 1, 1, shared, NULL, args, NULL));
++        if (timed && i >= 0) {
++            float ms;
++            CHECK(c105_record(kernel->stop, NULL));
++            CHECK(c105_sync(kernel->stop));
++            CHECK(c105_elapsed(&ms, kernel->start, kernel->stop));
++            if (!(ms > 0 && isfinite(ms))) return 1;
++            total_ms += ms;
++        }
++    }
++    if (timed) {
++        double ms = total_ms / 10;
++        printf("C105C %s ms_per_call=%.6f gbytes_s=%.4f\n", kernel->name, ms, bytes/(ms*1e6));
++    }
++    return 0;
++}
++
++static int c105c_check_rows(const float *input, const float *output, const uint16_t *mask,
++                            int rows, int heads, int batches, int nk, int valid, int first,
++                            int mask_width, int mask_rows, int mask_heads, int mask_batches) {
++    double worst = 0, worst_sum = 0;
++    double *reference = malloc(nk*sizeof(*reference));
++    if (!reference) return 1;
++    for (int b = 0; b < batches; ++b) for (int h = 0; h < heads; ++h) {
++        for (int q = 0; q < rows; ++q) {
++            size_t off = ((b*heads+h)*rows+q)*(size_t)nk;
++            int mr = ((b%mask_batches)*mask_heads + h%mask_heads)*mask_rows + first+q;
++            double top = -INFINITY, sum = 0, actual_sum = 0;
++            for (int k = 0; k < valid; ++k) {
++                double bias = mask ? from_half(mask[mr*mask_width+k]) : 0.0;
++                reference[k] = input[off+k] + bias;
++                top = fmax(top, reference[k]);
++            }
++            for (int k = 0; k < valid; ++k) {
++                reference[k] = reference[k] == -INFINITY ? 0.0 : exp(reference[k]-top);
++                sum += reference[k];
++            }
++            for (int k = 0; k < nk; ++k) {
++                double ref = k < valid && sum ? reference[k]/sum : 0.0;
++                double got = output[off+k];
++                double rel = ref ? fabs(got-ref)/ref : (got == 0 ? 0 : INFINITY);
++                if (!isfinite(got) || rel > 5e-6) {
++                    fprintf(stderr, "C105C softmax b=%d h=%d q=%d k=%d got=%.9g expected=%.12g\n",
++                            b, h, q, k, got, ref);
++                    free(reference);
++                    return 1;
++                }
++                worst = fmax(worst, rel);
++                actual_sum += got;
++            }
++            worst_sum = fmax(worst_sum, fabs(actual_sum - (sum ? 1.0 : 0.0)));
++        }
++    }
++    free(reference);
++    printf("C105C CHECK softmax nk=%d valid=%d mask=%d maxrel=%.8g max_row_sum_error=%.8g\n",
++           nk, valid, mask != NULL, worst, worst_sum);
++    return worst_sum > 1e-6;
++}
++
++static int c105c_rows(const struct c105c_kernel *kernel, int nk, int valid, int masked, int timed) {
++    const int rows = timed ? 256 : 5, heads = timed ? 12 : 4, batches = timed ? 1 : 4;
++    const int first = 7, mh = 2, mb = 2, mw = valid+3, mq = first+rows+2;
++    const size_t size = (size_t)batches*heads*rows*nk*sizeof(float);
++    const size_t mask_size = (size_t)mh*mb*mq*mw*sizeof(uint16_t);
++    float *input = malloc(size), *out = malloc(size);
++    uint16_t *mask = masked ? malloc(mask_size) : NULL;
++    CUdeviceptr scores = 0, mask_base = 0;
++    tesla_fa_rows_params p = {0};
++    int failed = 1;
++    if (!input || !out || (masked && !mask)) goto cleanup;
++    if (masked) {
++        for (int r = 0; r < mh*mb*mq; ++r) for (int k = 0; k < mw; ++k) {
++            float bias = (float)((int)(rng_u32()%41)-20)/8;
++            if (r%mq == first+1 || (k+r)%7 == 0) bias = -INFINITY;
++            if (r%mq == first+3) bias = k == valid/2 ? -0.5f : -INFINITY;
++            mask[r*mw+k] = to_half(bias);
++        }
++        // Exercise fa_prompt's unaligned view handling as well as the pitches.
++        C105C_TRY(pMemAlloc(&mask_base, mask_size+1));
++        p.mask = mask_base+1;
++        C105C_TRY(pMemcpyHtoD(p.mask, mask, mask_size));
++        p.ms.row = mw*2; p.ms.head = mq*p.ms.row; p.ms.batch = mh*p.ms.head;
++        p.mask_heads = mh; p.mask_batches = mb;
++    }
++    for (int r = 0; r < batches*heads*rows; ++r) for (int k = 0; k < nk; ++k) {
++        float x = ((int)(rng_u32()%257)-128)/16.0f + (r%2 ? 1000.0f : -1000.0f);
++        if (!timed && r%rows == 2) x = -INFINITY;
++        input[(size_t)r*nk+k] = k < valid ? x : NAN;
++    }
++    C105C_TRY(pMemAlloc(&scores, size));
++    p.scores = scores; p.nk = nk; p.nk_valid = valid; p.first_query = first; p.heads = heads;
++    // The measured rows fit comfortably. The 8192-key stress case exceeds
++    // the entire sm_11 shared store and exercises the in-place fallback.
++    p.cached = (unsigned)valid <= TESLA_FA_CACHED_KEYS;
++    double bytes = (double)batches*heads*rows*(4*nk + (4 + 2*masked)*valid);
++    C105C_TRY(c105c_launch(kernel, &p, rows, heads*batches, p.cached ? valid*4 : 0,
++                           timed, scores, input, size, bytes));
++    C105C_TRY(pMemcpyDtoH(out, scores, size));
++    failed = c105c_check_rows(input, out, mask, rows, heads, batches, nk, valid, first, mw, mq, mh, mb);
++cleanup:
++    if (mask_base) pMemFree(mask_base);
++    if (scores) pMemFree(scores);
++    free(mask); free(out); free(input);
++    return failed;
++}
++
++static int c105c_convert(const struct c105c_kernel *kernel, int nk, int pad, int heads, int timed) {
++    const size_t nsrc = (size_t)heads*nk*64, ndst = (size_t)heads*pad*64;
++    const size_t src_bytes = 2*nsrc*sizeof(uint16_t), dst_bytes = 2*ndst*sizeof(float);
++    uint16_t *src = malloc(src_bytes);
++    float *out = malloc(dst_bytes);
++    CUdeviceptr src_base = 0, dst_base = 0;
++    tesla_fa_convert_params p = {0};
++    int failed = 1;
++    if (!src || !out) goto cleanup;
++    for (size_t i = 0; i < 2*nsrc; ++i)
++        src[i] = to_half(random_weight());
++    for (size_t i = 0; i < 2*ndst; ++i) out[i] = NAN;
++    C105C_TRY(pMemAlloc(&src_base, src_bytes)); C105C_TRY(pMemAlloc(&dst_base, dst_bytes));
++    C105C_TRY(pMemcpyHtoD(src_base, src, src_bytes)); C105C_TRY(pMemcpyHtoD(dst_base, out, dst_bytes));
++    p.k = src_base; p.v = src_base + src_bytes/2;
++    p.k32 = dst_base; p.vt32 = dst_base + dst_bytes/2;
++    p.nk = nk; p.nk_pad = pad;
++    p.k_heads = p.v_heads = heads;
++    p.k_row = p.v_row = 64*2;
++    p.k_head = p.v_head = nk*64*2;
++    C105C_TRY(c105c_launch(kernel, &p, (pad/16)*4, heads, 0, timed, 0, NULL, 0,
++                           (double)(src_bytes + dst_bytes)));
++    C105C_TRY(pMemcpyDtoH(out, dst_base, dst_bytes));
++    for (int h = 0; h < heads; ++h) for (int k = 0; k < pad; ++k) for (int c = 0; c < 64; ++c) {
++        size_t i = ((size_t)h*nk+k)*64+c;
++        double ref_k = k < nk ? from_half(src[i]) : 0;
++        double ref_v = k < nk ? (double)from_half(src[nsrc+i]) : 0;
++        float got_k = out[((size_t)h*pad+k)*64+c], got_v = out[ndst+((size_t)h*64+c)*pad+k];
++        if (got_k != (float)ref_k || got_v != ref_v) {
++            fprintf(stderr, "C105C convert h=%d k=%d c=%d K=%.9g expected %.9g V=%.9g expected %.9g\n",
++                    h, k, c, got_k, ref_k, got_v, ref_v);
++            goto cleanup;
++        }
++    }
++    printf("C105C CHECK convert nk=%d pad=%d heads=%d\n", nk, pad, heads);
++    failed = 0;
++cleanup:
++    if (dst_base) pMemFree(dst_base);
++    if (src_base) pMemFree(src_base);
++    free(out); free(src);
++    return failed;
++}
++
++static int c105c_run(CUmodule mod) {
++    struct c105c_kernel kernels[] = {
++        {"tesla_fa_softmax_rows", NULL, TESLA_FA_SOFTMAX_THREADS, NULL, NULL},
++        {"tesla_fa_convert_kv", NULL, 256, NULL, NULL}
++    };
++    LOAD(pFuncGetAttribute, "cuFuncGetAttribute");
++    LOAD(c105_create, "cuEventCreate"); LOAD(c105_destroy, "cuEventDestroy_v2");
++    LOAD(c105_record, "cuEventRecord"); LOAD(c105_sync, "cuEventSynchronize");
++    LOAD(c105_elapsed, "cuEventElapsedTime");
++    CUfunction poison;
++    CHECK(pModuleGetFunction(&poison, mod, "tesla_c105_poison_shared"));
++    c105_event start = NULL, stop = NULL;
++    int failed = 1;
++    C105C_TRY(c105_create(&start, 0)); C105C_TRY(c105_create(&stop, 0));
++    for (int i = 0; i < 2; ++i) {
++        struct c105c_kernel *k = &kernels[i];
++        int regs, local;
++        C105C_TRY(pModuleGetFunction(&k->fn, mod, k->name));
++        C105C_TRY(pFuncGetAttribute(&regs, 4, k->fn)); C105C_TRY(pFuncGetAttribute(&local, 3, k->fn));
++        printf("C105C RESOURCE %s registers=%d local_bytes=%d\n", k->name, regs, local);
++        if (regs <= 0 || regs > 32 || local != 0) goto cleanup;
++        k->start = start; k->stop = stop;
++    }
++    for (int pass = 0; pass < 2; ++pass) {
++        rng_state = pass ? 0x9e3779b9u : 0x6d2b79f5u;
++        // Same stream, 128 CTAs filling 15 KiB with NaNs between repetitions.
++        if (pass) C105C_TRY(pLaunchKernel(poison, 128, 1, 1, 128, 1, 1, 0, NULL, NULL, NULL));
++        C105C_TRY(c105c_rows(&kernels[0], 192, 137, 1, 0));
++        C105C_TRY(c105c_rows(&kernels[0], 32, 32, 0, 0));
++        C105C_TRY(c105c_rows(&kernels[0], 32, 0, 0, 0));
++        C105C_TRY(c105c_rows(&kernels[0], 8192, 8191, 1, 0));
++        if (pass) C105C_TRY(pLaunchKernel(poison, 128, 1, 1, 128, 1, 1, 0, NULL, NULL, NULL));
++        C105C_TRY(c105c_convert(&kernels[1], 19, 64, 3, 0));
++    }
++    C105C_TRY(c105c_rows(&kernels[0], 1536, 1500, 0, 1));
++    C105C_TRY(c105c_convert(&kernels[1], 1500, 1536, 12, 1));
++    failed = 0;
++cleanup:
++    if (stop && c105_destroy(stop)) failed = 1;
++    if (start && c105_destroy(start)) failed = 1;
++    return failed;
++}
++
++#undef C105C_TRY
+diff --git a/ggml/src/ggml-tesla/test/test_fa_plan.cpp b/ggml/src/ggml-tesla/test/test_fa_plan.cpp
+new file mode 100644
+index 0000000..d07027b
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_fa_plan.cpp
+@@ -0,0 +1,47 @@
++// Host-only planner regression. Link against ggml-tesla and ggml-base.
++#include "ggml-backend.h"
++#include "../tesla-abi-fattn.h"
++
++#include <cstdio>
++
++GGML_BACKEND_API uint64_t tesla_fattn_scratch_bytes(unsigned nk, unsigned heads, unsigned rows,
++                                                    unsigned k_repeat, unsigned v_repeat, bool repair);
++GGML_BACKEND_API size_t tesla_fattn_plan(const tesla_fattn_params &, size_t, unsigned &, unsigned &);
++
++int main() {
++    const struct {
++        unsigned nq, nk, heads, k_repeat, v_repeat, budget;
++        float scale;
++        unsigned group, chunk;
++    } cases[] = {
++        {257,   64,  8, 1, 1, 27u<<20, 1.f,    8, 160}, // final 97 queries round to 128
++        {768, 2560,  8, 1, 1, 27u<<20, 1.f,    4, 256}, // qualifies despite two extra launches
++        {1500,1536, 12, 1, 1, 13320192, .125f,  6, 224}, // 30 CTAs on the smallest launch
++        {1500,1536, 12, 1, 1, 11894784, .125f,  4, 256},
++        {1500,1536, 12, 1, 1, 12u<<20,  .125f,  6, 192},
++        {1500,1536, 12, 1, 1, 27u<<20,  .125f,  6, 256},
++        {1500, 768,  8, 1, 1, 12u<<20,  .125f,  8, 256},
++        {1500,1024,  8, 1, 1, 12u<<20,  .125f,  8, 224},
++        {1500,1536,  8, 1, 1, 12u<<20,  .125f,  4, 256},
++        {1500,1536,  8, 1, 1, 27u<<20,  .125f,  8, 256},
++        {259,   67, 11, 1, 1,   262144, -.125f, 1, 160}, // below target at the old pressure ceiling
++        {768,   64, 12, 2, 4, 27u<<20, 1.f,    4, 256}, // fixed PV count, smallest legal group
++        {259,   67, 12, 3, 2,   311295, -.125f, 0,   0}, // one byte below minimum
++        {259,   67, 12, 3, 2,   311296, -.125f, 6,  32},
++    };
++    for (const auto &c : cases) {
++        tesla_fattn_params p = {};
++        p.nq = c.nq; p.nk = c.nk; p.heads = c.heads; p.scale = c.scale;
++        p.k_head_repeat = c.k_repeat; p.v_head_repeat = c.v_repeat;
++        unsigned group, chunk;
++        const size_t bytes = tesla_fattn_plan(p, c.budget, group, chunk);
++        if (group != c.group || chunk != c.chunk ||
++            bytes != tesla_fattn_scratch_bytes(c.nk, c.group, c.chunk, c.k_repeat, c.v_repeat, c.scale != 1.f)) {
++            std::fprintf(stderr, "planner nq=%u nk=%u budget=%u expected %ux%u, got %ux%u (%zu bytes)\n",
++                         c.nq, c.nk, c.budget, c.group, c.chunk, group, chunk, bytes);
++            return 1;
++        }
++    }
++    std::puts("FA64 planner PASS");
++    return 0;
++}
+diff --git a/ggml/src/ggml-tesla/test/test_fa_unfused.cpp b/ggml/src/ggml-tesla/test/test_fa_unfused.cpp
+new file mode 100644
+index 0000000..9f02bb1
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_fa_unfused.cpp
+@@ -0,0 +1,346 @@
++// Run against one backend build in fresh processes with FA_UNFUSED=0 and =1.
++#include "ggml.h"
++#include "ggml-alloc.h"
++#include "ggml-backend.h"
++#include "ggml-tesla.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <dlfcn.h>
++#include <limits>
++#include <vector>
++
++static const int D = 64, NQ = 259, NK = 67, H = 6, B = 4;
++
++struct launch_trace {
++    unsigned unfused, r16, repairs, shorter_final;
++};
++
++static void record_launch(ggml_log_level, const char *message, void *data) {
++    launch_trace *t = static_cast<launch_trace *>(data);
++    unsigned last, nominal;
++    if (std::sscanf(message, "ggml-tesla: FA64 final group heads=%u nominal=%u", &last, &nominal) == 2 &&
++        last > 0 && last < nominal) ++t->shorter_final;
++    if (!std::strcmp(message, "ggml-tesla: FA64 unfused submitted\n")) ++t->unfused;
++    if (!std::strcmp(message, "ggml-tesla: FA64 r16 submitted\n")) ++t->r16;
++    if ((t->unfused || t->r16) &&
++        !std::strcmp(message, "ggml-tesla: MUL_MAT alignment alloc 4194304 ok\n")) ++t->repairs;
++    std::fputs(message, stderr);
++}
++
++static bool compute(ggml_backend_t backend, ggml_cgraph *graph, bool repair = false,
++                    bool require_shorter_final = false) {
++    launch_trace trace = {};
++    ggml_log_callback previous;
++    void *opaque;
++    ggml_log_get(&previous, &opaque);
++    ggml_log_set(record_launch, &trace);
++    const ggml_status status = ggml_backend_graph_compute(backend, graph);
++    ggml_log_set(previous, opaque);
++    const char *setting = std::getenv("GGML_TESLA_FA_UNFUSED");
++    const bool unfused = !setting || std::strcmp(setting, "0") != 0;
++    if (status != GGML_STATUS_SUCCESS || trace.unfused != unsigned(unfused) ||
++        trace.r16 != unsigned(!unfused) || trace.repairs != unsigned(repair)) {
++        std::fprintf(stderr, "expected %s, repair=%d; got status=%d unfused=%u r16=%u repairs=%u\n",
++                     unfused ? "unfused" : "r16", repair, int(status), trace.unfused, trace.r16, trace.repairs);
++        return false;
++    }
++    if (unfused && require_shorter_final && trace.shorter_final != 1) {
++        std::fprintf(stderr, "expected one shorter final head group, observed %u\n", trace.shorter_final);
++        return false;
++    }
++    return true;
++}
++
++// All finite inputs are exact multiples of powers of two in both F16 and F32.
++static float datum(int c, int row, int head, int batch, int salt) {
++    return ((c*(row+3) + 13*row + 17*head + 19*batch + salt) % 43 - 21)/32.f;
++}
++
++static float bias(int k, int q, int h, int b) {
++    if (k == NK-1 || q == 257 || (k + q + 2*h + b) % 7 == 0) return -INFINITY;
++    return ((k + q + h + 3*b) % 9 - 4)/8.f;
++}
++
++static ggml_tensor * make_view(ggml_context *ctx, ggml_type type, int width, int rows,
++                               int heads, int batches, unsigned pitch, unsigned offset, bool interleave) {
++    const unsigned row = interleave ? heads*pitch : pitch;
++    const unsigned head = interleave ? pitch : rows*pitch;
++    const unsigned batch = rows*heads*pitch;
++    ggml_tensor *owner = ggml_new_tensor_1d(ctx, type, (batches*batch + 64)/ggml_type_size(type));
++    return ggml_view_4d(ctx, owner, width, rows, heads, batches, row, head, batch, offset);
++}
++
++static void upload(ggml_tensor *t, int salt, bool masked) {
++    std::vector<unsigned char> storage(ggml_nbytes(t->view_src), 0xa5);
++    for (int b = 0; b < t->ne[3]; ++b) for (int h = 0; h < t->ne[2]; ++h)
++        for (int r = 0; r < t->ne[1]; ++r) for (int c = 0; c < t->ne[0]; ++c) {
++            float x = salt == 0 ? bias(c,r,h,b) : datum(c,r,h,b,salt);
++            if (masked && salt == 3 && r == NK-1) x = std::numeric_limits<float>::quiet_NaN();
++            unsigned char *dst = &storage[t->view_offs + c*t->nb[0] + r*t->nb[1] + h*t->nb[2] + b*t->nb[3]];
++            if (t->type == GGML_TYPE_F32) std::memcpy(dst, &x, sizeof(x));
++            else {
++                ggml_fp16_t half = ggml_fp32_to_fp16(x);
++                std::memcpy(dst, &half, sizeof(half));
++            }
++        }
++    ggml_backend_tensor_set(t->view_src, &storage[0], 0, storage.size());
++}
++
++static bool check(const std::vector<unsigned char> &out, unsigned offset, bool masked, int heads, int mask_heads) {
++    const size_t used = size_t(D)*NQ*heads*B*4;
++    for (size_t i = 0; i < out.size(); ++i)
++        if ((i < offset || i >= offset + used) && out[i] != 0xa5) return false;
++    double worst = 0;
++    for (int b = 0; b < B; ++b) for (int h = 0; h < heads; ++h) for (int q = 0; q < NQ; ++q) {
++        double logits[NK], top = -INFINITY, sum = 0, expected[D] = {};
++        for (int k = 0; k < NK; ++k) {
++            double dot = 0;
++            for (int c = 0; c < D; ++c)
++                dot += datum(c,q,h,b,1)*datum(c,k,masked ? h/3 : h,masked ? b/2 : b,2);
++            logits[k] = -0.125*dot + (masked ? bias(k,q,h%mask_heads,b%2) : 0);
++            top = std::max(top, logits[k]);
++        }
++        for (int k = 0; k < NK; ++k) {
++            if (logits[k] == -INFINITY) continue;
++            double weight = std::exp(logits[k]-top);
++            sum += weight;
++            for (int c = 0; c < D; ++c) expected[c] += weight*datum(c,k,masked ? h/2 : h,masked ? 0 : b,3);
++        }
++        for (int c = 0; c < D; ++c) {
++            float got;
++            size_t index = ((b*NQ + q)*heads + h)*D + c;
++            std::memcpy(&got, &out[offset+index*sizeof(float)], sizeof(got));
++            double ref = sum ? expected[c]/sum : 0.0;
++            double error = std::fabs(got-ref);
++            if (!(error <= 2e-5) || (!sum && got != 0)) {
++                std::fprintf(stderr, "b=%d h=%d q=%d c=%d got=%.9g expected=%.9g\n", b,h,q,c,got,ref);
++                return false;
++            }
++            worst = std::max(worst, error);
++        }
++    }
++    std::printf("FA64 masked=%d max absolute error %.8g\n", int(masked), worst);
++    return true;
++}
++
++GGML_BACKEND_API uint64_t tesla_fattn_scratch_bytes(unsigned nk, unsigned heads, unsigned rows,
++                                                    unsigned k_repeat, unsigned v_repeat, bool repair);
++static bool tile_fits(ggml_backend_t backend, size_t bytes) {
++    ggml_backend_buffer_t probe = ggml_backend_alloc_buffer(backend, bytes);
++    if (!probe) return false;
++    ggml_backend_buffer_free(probe);
++    return true;
++}
++
++static bool hold_for_group(ggml_backend_t backend, std::vector<ggml_backend_buffer_t> &held,
++                           int heads, int group, int group_rows, int k_repeat, int v_repeat) {
++    // Both graphs scale Q, so both probes need the repair region.
++    const size_t all_bytes = tesla_fattn_scratch_bytes(NK, heads, 32, k_repeat, v_repeat, true);
++    const size_t group_bytes = tesla_fattn_scratch_bytes(NK, group, group_rows, k_repeat, v_repeat, true);
++    size_t step = 64u<<20;
++    while (tile_fits(backend, all_bytes)) {
++        ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(backend, step);
++        if (buf && tile_fits(backend, group_bytes)) {
++            held.push_back(buf);
++            continue;
++        }
++        if (buf) ggml_backend_buffer_free(buf);
++        if (step == 256) { // Smallest physical allocation in tesla_buffer_alloc.
++            std::fprintf(stderr, "FA64 pressure SKIPPED (%d heads): all-head tile (%zu bytes) still fits; "
++                         "cannot hold another buffer and fit the %d-head tile (%zu bytes)\n",
++                         heads, all_bytes, group, group_bytes);
++            return false;
++        }
++        step /= 2;
++    }
++    // Probe independently, with exactly the holds that will remain during FA.
++    if (!tile_fits(backend, group_bytes)) {
++        std::fprintf(stderr, "FA64 pressure SKIPPED (%d heads): neither the all-head tile (%zu bytes) "
++                     "nor the %d-head tile (%zu bytes) fits\n", heads, all_bytes, group, group_bytes);
++        return false;
++    }
++    std::fprintf(stderr, "FA64 pressure: %d-head probe (%zu bytes) failed, %d-head probe (%zu bytes) fit\n",
++                 heads, all_bytes, group, group_bytes);
++    return true;
++}
++
++static bool run(ggml_backend_t backend, ggml_backend_dev_t dev, bool masked, unsigned *pressure_skips = NULL) {
++    ggml_init_params init = { 2*1024*1024, NULL, true };
++    ggml_context *ctx = ggml_init(init);
++    const unsigned offset = masked ? 1 : 8;
++    const int heads = pressure_skips ? (masked ? 12 : 11) : H, mask_heads = pressure_skips ? 4 : 2;
++    const int k_heads = masked ? heads/3 : heads, v_heads = masked ? heads/2 : heads;
++    ggml_tensor *q = make_view(ctx, GGML_TYPE_F32, D, NQ, heads, B, masked ? 259 : 256, offset, false);
++    ggml_tensor *k = make_view(ctx, GGML_TYPE_F16, D, NK, k_heads, B, 136, 4, true);
++    ggml_tensor *v = make_view(ctx, GGML_TYPE_F16, D, NK, v_heads, B, 140, 8, false);
++    ggml_tensor *m = masked ? make_view(ctx, GGML_TYPE_F16, NK, NQ, mask_heads, 2, NK*2, 1, false) : NULL;
++    ggml_tensor *fa = ggml_flash_attn_ext(ctx, q, k, v, m, -0.125f, 0, 0);
++    if (masked) {
++        // The ggml constructor currently requires equal batch extents. Exercise
++        // the broader batch-broadcast contract admitted by the Tesla backend.
++        fa->src[1] = ggml_view_4d(ctx, k, D, NK, k_heads, 2, k->nb[1], k->nb[2], k->nb[3], 0);
++        fa->src[2] = ggml_view_4d(ctx, v, D, NK, v_heads, 1, v->nb[1], v->nb[2], v->nb[3], 0);
++    }
++    // Exercise direct PV output and the byte scatter, each with guards on both sides.
++    ggml_tensor *dst = make_view(ctx, GGML_TYPE_F32, D, heads, NQ, B, D*4, offset, false);
++    dst->op = fa->op;
++    std::memcpy(dst->src, fa->src, sizeof(dst->src));
++    std::memcpy(dst->op_params, fa->op_params, sizeof(dst->op_params));
++    ggml_cgraph *graph = ggml_new_graph(ctx);
++    ggml_build_forward_expand(graph, dst);
++    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    bool ok = buffer && ggml_backend_dev_supports_op(dev, dst);
++    if (ok) {
++        upload(q,1,masked); upload(k,2,masked); upload(v,3,masked);
++        if (m) upload(m,0,true);
++        std::vector<unsigned char> out(ggml_nbytes(dst->view_src), 0xa5);
++        ggml_backend_tensor_set(dst->view_src, &out[0], 0, out.size());
++        // At 11 MHA heads, 3 x 96 gives at least 6 CTAs on every PV. A
++        // one-head group can reach at most 4 on its smallest PV at nq=259.
++        // Excluding all 11 therefore forces a non-divisor of the prime head count.
++        // The six-head masked probe spans both GQA repeats.
++        std::vector<ggml_backend_buffer_t> held;
++        if (pressure_skips && !hold_for_group(backend, held, heads, masked ? 6 : 3, masked ? 32 : 96,
++                                              heads/k_heads, heads/v_heads)) {
++            ++*pressure_skips;
++        } else {
++            ok = compute(backend, graph, false, pressure_skips && !masked);
++            if (ok) {
++                ggml_backend_tensor_get(dst->view_src, &out[0], 0, out.size());
++                ok = check(out, offset, masked, heads, mask_heads);
++            }
++        }
++        for (ggml_backend_buffer_t buf : held) ggml_backend_buffer_free(buf);
++    }
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++    return ok;
++}
++
++static bool check_constant(ggml_tensor *t, float expected, float tolerance = 0) {
++    std::vector<float> out(ggml_nelements(t));
++    ggml_backend_tensor_get(t, out.data(), 0, ggml_nbytes(t));
++    for (size_t i = 0; i < out.size(); ++i) {
++        if (!(std::fabs(out[i] - expected) <= tolerance)) {
++            std::fprintf(stderr, "element %zu got %.9g expected %.9g\n", i, out[i], expected);
++            return false;
++        }
++    }
++    return true;
++}
++
++// nk=2: logits [0,-200], V component [1,NaN] or [1,+Inf].
++// nk=1: scaling Q gives -256; applying the same scale to K overflows.
++static bool numeric_edge(ggml_backend_t backend, ggml_backend_dev_t dev, int nk, float zero_weight_v) {
++    ggml_context *ctx = ggml_init({2*1024*1024, NULL, true});
++    ggml_tensor *q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 64);
++    ggml_tensor *k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D, nk);
++    ggml_tensor *v = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D, nk);
++    ggml_tensor *fa = ggml_flash_attn_ext(ctx, q, k, v, NULL, nk == 1 ? std::ldexp(1.f,120) : 1.f, 0, 0);
++    ggml_cgraph *graph = ggml_new_graph(ctx);
++    ggml_build_forward_expand(graph, fa);
++    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    bool ok = buffer && ggml_backend_dev_supports_op(dev, fa);
++    if (ok) {
++        std::vector<float> query(64*D, 0.f);
++        for (int row = 0; row < 64; ++row) query[row*D] = nk == 1 ? std::ldexp(1.f,-120) : 1.f;
++        std::vector<ggml_fp16_t> key(nk*D, 0), value(nk*D, ggml_fp32_to_fp16(1.f));
++        key[(nk-1)*D] = ggml_fp32_to_fp16(nk == 1 ? -256.f : -200.f);
++        if (nk == 2) value[D] = ggml_fp32_to_fp16(zero_weight_v);
++        ggml_backend_tensor_set(q, query.data(), 0, ggml_nbytes(q));
++        ggml_backend_tensor_set(k, key.data(), 0, ggml_nbytes(k));
++        ggml_backend_tensor_set(v, value.data(), 0, ggml_nbytes(v));
++        ggml_backend_tensor_memset(fa, 0xff, 0, ggml_nbytes(fa));
++        ok = compute(backend, graph) && check_constant(fa, 1.f);
++    }
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++    return ok;
++}
++
++// ggml reports free VRAM after a 64 MiB reserve. Query physical free bytes in
++// the backend's current CUDA context so each pressure condition is observable.
++static bool hold_to(ggml_backend_t backend, std::vector<ggml_backend_buffer_t> &held, size_t target) {
++    void *driver = dlopen("libcuda.so.1", RTLD_NOW);
++    if (!driver) return false;
++    typedef int (*mem_info_fn)(size_t *, size_t *);
++    mem_info_fn info = reinterpret_cast<mem_info_fn>(dlsym(driver, "cuMemGetInfo_v2"));
++    size_t available = 0, total = 0;
++    bool ok = info && !info(&available, &total) && available >= target;
++    size_t step = 64u<<20;
++    while (ok && available > target) {
++        const size_t before = available;
++        const size_t request = std::min(step, before-target);
++        ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(backend, request);
++        if (!buf) {
++            if (request <= 65536) break;
++            step = request/2;
++            continue;
++        }
++        held.push_back(buf);
++        ok = !info(&available, &total) && available < before;
++    }
++    dlclose(driver);
++    std::fprintf(stderr, "FA64 pressure: %zu bytes free before FA\n", available);
++    // Allow the driver's page rounding.
++    return ok && available <= target && available >= target - 65536;
++}
++
++static bool scratch_then_repair(ggml_backend_t backend) {
++    ggml_context *ctx = ggml_init({2*1024*1024, NULL, true});
++    ggml_tensor *q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 256, 12);
++    ggml_tensor *k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, 1500, 12);
++    ggml_tensor *v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, 1500, 12);
++    ggml_tensor *fa = ggml_flash_attn_ext(ctx, q, k, v, NULL, 1.f, 0, 0);
++    ggml_tensor *w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 64);
++    ggml_tensor *x = make_view(ctx, GGML_TYPE_F32, 1024, 1024, 1, 1, 4096, 2, false);
++    ggml_tensor *mm = ggml_mul_mat(ctx, w, x);
++    ggml_cgraph *graph = ggml_new_graph(ctx);
++    ggml_build_forward_expand(graph, fa);
++    ggml_build_forward_expand(graph, mm);
++    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    std::vector<ggml_backend_buffer_t> held;
++    bool ok = buffer != NULL;
++    if (ok) {
++        ggml_backend_tensor_memset(q, 0, 0, ggml_nbytes(q));
++        ggml_backend_tensor_memset(k, 0, 0, ggml_nbytes(k));
++        ggml_backend_tensor_memset(v, 0, 0, ggml_nbytes(v));
++        std::vector<ggml_fp16_t> last(D, ggml_fp32_to_fp16(1500.f));
++        for (int h = 0; h < 12; ++h)
++            ggml_backend_tensor_set(v, last.data(), h*v->nb[2] + 1499*v->nb[1], D*sizeof(ggml_fp16_t));
++        std::vector<float> ones(ggml_nelements(x), 1.f);
++        ggml_backend_tensor_set(x, ones.data(), 0, ggml_nbytes(x));
++        ggml_backend_tensor_set(w, ones.data(), 0, ggml_nbytes(w));
++        ggml_backend_tensor_memset(mm, 0xff, 0, ggml_nbytes(mm));
++        ggml_backend_tensor_memset(fa, 0xff, 0, ggml_nbytes(fa));
++        ok = hold_to(backend, held, 30u<<20) && compute(backend, graph, true) &&
++             check_constant(fa, 1.f, 2e-5f) && check_constant(mm, 1024.f);
++    }
++    for (ggml_backend_buffer_t buf : held) ggml_backend_buffer_free(buf);
++    ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++    return ok;
++}
++
++int main() {
++    if (setenv("GGML_TESLA_FA_LOG", "1", 1) || setenv("GGML_TESLA_ALIGN_LOG", "1", 1)) return 1;
++    ggml_backend_reg_t reg = ggml_backend_tesla_reg();
++    if (!reg || !ggml_backend_reg_dev_count(reg)) return 1;
++    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
++    ggml_backend_t backend = ggml_backend_dev_init(dev, NULL);
++    if (!backend) return 1;
++    unsigned pressure_skips = 0;
++    bool ok = run(backend, dev, false) && run(backend, dev, true) &&
++              run(backend, dev, false, &pressure_skips) && run(backend, dev, true, &pressure_skips) &&
++              numeric_edge(backend, dev, 2, std::numeric_limits<float>::quiet_NaN()) &&
++              numeric_edge(backend, dev, 2, std::numeric_limits<float>::infinity()) &&
++              numeric_edge(backend, dev, 1, 0.f) && scratch_then_repair(backend);
++    ggml_backend_free(backend);
++    if (ok && pressure_skips) std::printf("FA64 completed with %u pressure case(s) SKIPPED\n", pressure_skips);
++    else std::puts(ok ? "FA64 PASS" : "FA64 FAIL");
++    return ok ? 0 : 1;
++}
+diff --git a/ggml/src/ggml-tesla/test/test_mm.c b/ggml/src/ggml-tesla/test/test_mm.c
+index 9437146..058c879 100644
+--- a/ggml/src/ggml-tesla/test/test_mm.c
++++ b/ggml/src/ggml-tesla/test/test_mm.c
+@@ -656,10 +656,14 @@ static int c79_run(CUmodule mod, int c95) {
+ #include "test_c80.h"
+ #include "test_c81.h"
+ #include "test_c83.h"
++#include "test_c105.h"
++#include "test_c105c.h"
+ 
+ static int run_mm(int argc, char **argv, int c75, int c77, int c79, int c80, int c81, int c83, int c92, int c95, int c96, int c97) {
+     const int c99 = argc == 3 && strcmp(argv[2], "--c99") == 0;
+-    if (argc != 2 && !c75 && !c77 && !c79 && !c80 && !c81 && !c83 && !c92 && !c95 && !c96 && !c97 && !c99) { fprintf(stderr, "usage: %s module.ptx-or-cubin [--c75|--c77|--c79|--c80|--c81|--c83|--c92|--c95|--c96|--c97|--c99]\n", argv[0]); return 2; }
++    const int c105 = argc == 3 && strcmp(argv[2], "--c105") == 0;
++    const int c105c = argc == 3 && strcmp(argv[2], "--c105c") == 0;
++    if (argc != 2 && !c75 && !c77 && !c79 && !c80 && !c81 && !c83 && !c92 && !c95 && !c96 && !c97 && !c99 && !c105 && !c105c) { fprintf(stderr, "usage: %s module.ptx-or-cubin [--c75|--c77|--c79|--c80|--c81|--c83|--c92|--c95|--c96|--c97|--c99|--c105|--c105c]\n", argv[0]); return 2; }
+     lib = dlopen("libcuda.so.1", RTLD_NOW);
+     if (!lib) { fprintf(stderr, "dlopen libcuda.so.1: %s\n", dlerror()); return 2; }
+     if (load_driver() != 0) return 2;
+@@ -678,6 +682,18 @@ static int run_mm(int argc, char **argv, int c75, int c77, int c79, int c80, int
+     if (version != TESLA_ABI_VERSION) { fprintf(stderr, "ABI version mismatch: module=%u host=%u\n", version, TESLA_ABI_VERSION); return 1; }
+     printf("device=%s ABI=%u module=%s\n", name, version, argv[1]);
+ 
++    if (c105c) {
++        int failed = c105c_run(mod);
++        pModuleUnload(mod); pCtxDestroy(ctx); free(image);
++        return failed;
++    }
++    if (c105) {
++        // C105_Q8=1: time the existing Q8 tiles at the attention shapes instead (AGY's zero-code pre-check).
++        int failed = getenv("C105_Q8") ? (c77_case(mod, 64, 1536, 256, 12, 1, 1) | c77_case(mod, 1536, 64, 256, 12, 1, 1))
++                                       : c105_run(mod);
++        pModuleUnload(mod); pCtxDestroy(ctx); free(image);
++        return failed;
++    }
+     if (c99) {
+         CUfunction fn;
+         int regs, local;
+@@ -758,6 +774,8 @@ int main(int argc, char **argv) {
+     const int c96 = argc == 3 && strcmp(argv[2], "--c96") == 0;
+     const int c97 = argc == 3 && strcmp(argv[2], "--c97") == 0;
+     const int status = run_mm(argc, argv, c75, c77, c79, c80, c81, c83, c92, c95, c96, c97);
++    if (argc == 3 && strcmp(argv[2], "--c105") == 0) puts(status == 0 ? "C105 VERDICT PASS" : "C105 VERDICT FAIL");
++    if (argc == 3 && strcmp(argv[2], "--c105c") == 0) puts(status == 0 ? "C105C VERDICT PASS" : "C105C VERDICT FAIL");
+     if (c97) puts(status == 0 ? "TEST_MM C97 PASS" : "TEST_MM C97 FAIL");
+     if (c96) puts(status == 0 ? "TEST_MM C96 PASS" : "TEST_MM C96 FAIL");
+     if (c95) puts(status == 0 ? "TEST_MM C95 PASS" : "TEST_MM C95 FAIL");

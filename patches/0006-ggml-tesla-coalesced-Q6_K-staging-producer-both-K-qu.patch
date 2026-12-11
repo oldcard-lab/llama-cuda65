@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Thu, 10 Dec 2026 21:54:22 -0600
-Subject: [PATCH 6/8] ggml-tesla: coalesced Q6_K staging producer; both K-quant
+Subject: [PATCH 6/9] ggml-tesla: coalesced Q6_K staging producer; both K-quant
  types stage from N >= 32
 
 The Q6_K staging kernel reads and writes aligned 64-byte half-warp segments

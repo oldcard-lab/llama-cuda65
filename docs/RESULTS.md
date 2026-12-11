@@ -72,6 +72,7 @@ is why even a few layers on the card help.
 | Coalesced Q6_K staging (2.0x faster staging) | Q6_K prompt GEMM at N = 32: 0.85-0.87x -> 1.05-1.11x vs the unstaged tile |
 | Misaligned MUL_MAT operands repaired at dispatch; FA head-64 prompt kernel without local memory | no failures on odd-offset views; results and speed unchanged (whisper ~1% faster) |
 | FA head-64 prompt kernel: 16 query rows per block (staging shared by twice the rows) | prompt attention -14%; whisper small.en encode 11.9 -> 11.5 s, transcripts identical |
+| Unfused FA prompt path for head size 64 (F32 matrix multiplies + row softmax, sized to free VRAM) | attention -27%; whisper small.en encode 11.4 -> 10.7 s, base.en 3.7 -> 3.4 s; batched perplexity within 0.05% |
 | Tiled and split-KV flash-attention decode | LFM2.5 decode at depth 2048 26.2 -> 30.1 |
 
 ## What did not work (kept for reference)

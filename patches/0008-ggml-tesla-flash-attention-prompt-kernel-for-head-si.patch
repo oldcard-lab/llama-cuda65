@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Fri, 11 Dec 2026 08:52:03 -0600
-Subject: [PATCH 8/8] ggml-tesla: flash-attention prompt kernel for head size
+Subject: [PATCH 8/9] ggml-tesla: flash-attention prompt kernel for head size
  64 runs 16 query rows per block
 
 Each staged block of K/V now serves 16 query rows instead of 8 (256 threads
