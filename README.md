@@ -19,7 +19,7 @@ standalone kernel harnesses compare bit for bit where the arithmetic order is ke
 | Reranking | works | bge-reranker-v2-m3: same order as the CPU, 1.23x faster |
 | Tool calls | works | FunctionGemma (with the included parser) and granite-4.0-350m |
 | Vision | works | LFM2.5-VL-450M with the projector on the CPU: 7.8 s vs 13.2 s |
-| Speech (whisper.cpp) | works | small.en q8_0: 13.9 s vs 27.8 s on an 11 s clip, WER 0 |
+| Speech (whisper.cpp) | works | small.en q8_0: 13.2 s vs 27.5 s on an 11 s clip, WER 0 |
 
 Weight types with card kernels: F32, F16, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K. Other types run their matrix
 products on the CPU. 512 MB holds 0.5B-class models whole and 1-1.7B models partly; see

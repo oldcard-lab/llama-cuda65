@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Fri, 11 Dec 2026 08:52:03 -0600
+Subject: [PATCH 8/8] ggml-tesla: flash-attention prompt kernel for head size
+ 64 runs 16 query rows per block
+
+Each staged block of K/V now serves 16 query rows instead of 8 (256 threads
+per block), halving the staging work per row. Prompt attention for head
+size 64 takes 14% less time on the GeForce 9600 GT and whisper small.en
+encodes 3.5% faster; results are unchanged. GGML_TESLA_FA_ROWS16=0 selects
+the previous kernel. The support check no longer queries kernel resources,
+so it cannot change the calling thread's CUDA context.
+---
+ ggml/src/ggml-tesla/tesla-kernel-abi.h     |  2 +-
+ ggml/src/ggml-tesla/tesla-kernels-fattn.cu |  6 ++++++
+ ggml/src/ggml-tesla/tesla-ops-fattn.cpp    | 19 +++++++++++++++----
+ 3 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-tesla/tesla-kernel-abi.h b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+index f65b6fb..04033b8 100644
+--- a/ggml/src/ggml-tesla/tesla-kernel-abi.h
++++ b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdint.h>
+ 
+-#define TESLA_ABI_VERSION 23u  /* Byte-row copies now cover every plane in one launch. */
++#define TESLA_ABI_VERSION 25u  /* 24 was the unlanded c101 fast prompt64; 25 adds tesla_fa_prompt64_r16. */
+ 
+ typedef struct {
+     uint64_t dense, view;
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+index 17a01e0..3694b50 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+@@ -177,6 +177,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_prompt64(tesla_fat
+     fa_prompt<64, TESLA_FA_ROWS_64>(p);
+ }
+ 
++// c103 (#75): 16 query rows per CTA (256 threads, 1 CTA = 8 warps per SM). Each staged K/V tile serves twice as many
++// rows; K/V staging measured 37% of this kernel's time (c102 ablation). Per-row arithmetic is unchanged.
++extern "C" __global__ __launch_bounds__(256, 1) void tesla_fa_prompt64_r16(tesla_fattn_params p) {
++    fa_prompt<64, 16>(p);
++}
++
+ extern "C" __global__ __launch_bounds__(64, 3) void tesla_fa_prompt128(tesla_fattn_params p) {
+     fa_prompt<128, TESLA_FA_ROWS_128>(p);
+ }
+diff --git a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+index 45772f2..37771ba 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+@@ -54,10 +54,21 @@ static bool fa_kv(const ggml_tensor * t, const ggml_tensor * q) {
+     return t->ne[0] == q->ne[0] && q->ne[2] % t->ne[2] == 0 && q->ne[3] % t->ne[3] == 0;
+ }
+ 
+-static unsigned fa_query_tile(const ggml_tensor * q) {
++static bool fa_prompt64_r16() {
++    static const bool on = [] {
++        const char *e = std::getenv("GGML_TESLA_FA_ROWS16");
++        return !(e && std::strcmp(e, "0") == 0) && tesla::kernel_zero_local("tesla_fa_prompt64_r16", 32);
++    }();
++    return on;
++}
++
++// probe = false is for the support check: it must not query kernel resources (that makes the Tesla context current
++// on the caller's thread, r103). It returns the smallest tile, so its grid bound is the strictest one.
++static unsigned fa_query_tile(const ggml_tensor * q, bool probe = true) {
+     if (q->ne[1] <= TESLA_FA_DECODE_MAX) return 1;
+     if (q->ne[0] == 32) return TESLA_FA_ROWS_32;
+-    return q->ne[0] == 64 ? TESLA_FA_ROWS_64 : TESLA_FA_ROWS_128;
++    if (q->ne[0] == 64) return probe && fa_prompt64_r16() ? 16u : TESLA_FA_ROWS_64;
++    return TESLA_FA_ROWS_128;
+ }
+ 
+ bool tesla_fattn_supported(const ggml_tensor * op) {
+@@ -80,7 +91,7 @@ bool tesla_fattn_supported(const ggml_tensor * op) {
+     float params[3];
+     std::memcpy(params, op->op_params, sizeof(params));
+     if (params[1] != 0.0f || params[2] != 0.0f) return false;
+-    return (q->ne[1] - 1) / fa_query_tile(q) < 65535 && q->ne[2] * q->ne[3] <= 65535;
++    return (q->ne[1] - 1) / fa_query_tile(q, false) < 65535 && q->ne[2] * q->ne[3] <= 65535;
+ }
+ 
+ static tesla_fa_strides fa_strides(const ggml_tensor * t) {
+@@ -155,7 +166,7 @@ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op) {
+     const char *kernel;
+     switch (d) {
+         case 32: kernel = decode ? "tesla_fa_decode32" : "tesla_fa_prompt32"; break;
+-        case 64: kernel = decode ? "tesla_fa_decode64" : "tesla_fa_prompt64"; break;
++        case 64: kernel = decode ? "tesla_fa_decode64" : (rows == 16 ? "tesla_fa_prompt64_r16" : "tesla_fa_prompt64"); break;
+         default: kernel = decode ? "tesla_fa_decode128" : "tesla_fa_prompt128"; break;
+     }
+     return tesla::launch(kernel, (p.nq + rows - 1) / rows, planes,

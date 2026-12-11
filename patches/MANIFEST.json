@@ -5,32 +5,36 @@
   "patches": [
     {
       "file": "0001-ggml-ggml-tesla-backend-for-compute-capability-1.x-N.patch",
-      "sha256": "029f57fab9537a0fe07d64f23b4b0f907f7fe1e747e4404aa4647e7796515ba0"
+      "sha256": "e32cf2c8fff1be534aafe3e74291b8ce19ce03ec1745e5367640aed545a471f6"
     },
     {
       "file": "0002-tests-flash-attention-head-size-32-cases-for-test-ba.patch",
-      "sha256": "5d137b11ae9028f1ece0e5357c49ec95c1310ef4f176c46b064b103f582d8fef"
+      "sha256": "9d80e696d88676be846ef56982b5ff67be1d9b5d85b300a997926ad8fad134bb"
     },
     {
       "file": "0003-common-FunctionGemma-tool-call-parser.patch",
-      "sha256": "3f96f5c764365091c7fe518c82610d362ed2733edde52a641e44ddc0cc15a79e"
+      "sha256": "4955d9038e16eb2759707d5a3cea2bbc67ff50ad698c9f9eb55d6770130dad5a"
     },
     {
       "file": "0004-ggml-tesla-K-quant-prompt-GEMMs-dequantize-each-weig.patch",
-      "sha256": "1198e59cb371083ff1521138a9db153a3af09339025ce66b030542bec601a87c"
+      "sha256": "82032a173c3fc79276c14c37d41bb30bb5c2dcf30e3d176e2d25f3eba4e06400"
     },
     {
       "file": "0005-ggml-tesla-coalesced-Q4_K-staging-producer-per-type-.patch",
-      "sha256": "eb066a2781c44059da52ce79b7c550388c9fea29afd47b68b503ddd17d95c53e"
+      "sha256": "88ba1d66687eab26db7d1736a0eb3a80f5eeaec53f4508ece5c4cc24cbe79f32"
     },
     {
       "file": "0006-ggml-tesla-coalesced-Q6_K-staging-producer-both-K-qu.patch",
-      "sha256": "1372c922b9d05334ca72bc96d14f1317fec6aebd021c294e7af782df39ed530b"
+      "sha256": "73e3559008c5c246e94eb4fb1cf78b27648a1e28f20ea39be5033c967523387e"
     },
     {
       "file": "0007-ggml-tesla-repair-misaligned-MUL_MAT-operands-at-dis.patch",
-      "sha256": "144d3d188968f62306562b2ff8694ef68c48f4ab647746cea9746f57e536691a"
+      "sha256": "2ef615888024a06aa166c8518e44ecbe3157783aff2643ffa7f015f83a584b68"
+    },
+    {
+      "file": "0008-ggml-tesla-flash-attention-prompt-kernel-for-head-si.patch",
+      "sha256": "fe25167c01fb022c8d991d561477c00792ef84720ad25718982a3199598b707a"
     }
   ],
-  "tree": "a5cb8a23028ae2749b95324f5fab136c5ff17be3"
+  "tree": "c5ee48b62b9af4e30cd10d8afe639e4f70ce76d9"
 }

@@ -71,6 +71,7 @@ is why even a few layers on the card help.
 | Coalesced Q4_K staging (2.6x faster staging) | LFM2.5 Q4_K_M vs no staging: ub32 +3.9%, ub128 +6.7%, pp512 +8.8% |
 | Coalesced Q6_K staging (2.0x faster staging) | Q6_K prompt GEMM at N = 32: 0.85-0.87x -> 1.05-1.11x vs the unstaged tile |
 | Misaligned MUL_MAT operands repaired at dispatch; FA head-64 prompt kernel without local memory | no failures on odd-offset views; results and speed unchanged (whisper ~1% faster) |
+| FA head-64 prompt kernel: 16 query rows per block (staging shared by twice the rows) | prompt attention -14%; whisper small.en encode 11.9 -> 11.5 s, transcripts identical |
 | Tiled and split-KV flash-attention decode | LFM2.5 decode at depth 2048 26.2 -> 30.1 |
 
 ## What did not work (kept for reference)
