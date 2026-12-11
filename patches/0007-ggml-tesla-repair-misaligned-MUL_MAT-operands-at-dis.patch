@@ -1,0 +1,935 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Fri, 11 Dec 2026 00:19:12 -0600
+Subject: [PATCH 7/7] ggml-tesla: repair misaligned MUL_MAT operands at
+ dispatch; prompt64 without local memory
+
+A MUL_MAT operand that turns out misaligned at dispatch (an odd byte offset
+view inside an owner placed on the GPU) is copied to dense, overflow-checked
+aligned scratch, computed there and copied back in one launch, instead of
+failing the graph; aligned operands are unchanged. The head-size-64
+flash-attention prompt kernel now declares 2 CTAs per SM (the number its
+shared memory allows), which removes its register spill to local memory.
+Results are unchanged.
+---
+ ggml/src/ggml-tesla/ggml-tesla.cpp         | 404 ++++++++++++++-------
+ ggml/src/ggml-tesla/tesla-kernel-abi.h     |   8 +-
+ ggml/src/ggml-tesla/tesla-kernels-fattn.cu |   4 +-
+ ggml/src/ggml-tesla/tesla-kernels.cu       |  26 ++
+ ggml/src/ggml-tesla/tesla-ops-kquant.cpp   |  12 +-
+ ggml/src/ggml-tesla/test/test_c99.h        | 264 ++++++++++++++
+ ggml/src/ggml-tesla/test/test_mm.c         |  27 +-
+ 7 files changed, 599 insertions(+), 146 deletions(-)
+ create mode 100644 ggml/src/ggml-tesla/test/test_c99.h
+
+diff --git a/ggml/src/ggml-tesla/ggml-tesla.cpp b/ggml/src/ggml-tesla/ggml-tesla.cpp
+index b1f9ceb..5f3d8f3 100644
+--- a/ggml/src/ggml-tesla/ggml-tesla.cpp
++++ b/ggml/src/ggml-tesla/ggml-tesla.cpp
+@@ -35,7 +35,7 @@ bool tesla_rope_compute(const ggml_tensor * op);
+ bool tesla_getrows_supported(const ggml_tensor * op);
+ bool tesla_getrows_compute(const ggml_tensor * op);
+ bool tesla_kquant_supported(const ggml_tensor * op);
+-bool tesla_kquant_compute(tesla_backend_context &ctx, const ggml_tensor *op);
++bool tesla_kquant_compute(tesla_backend_context &ctx, const ggml_tensor *op, bool allow_evict);
+ bool tesla_norm_supported(const ggml_tensor * op);
+ bool tesla_norm_compute(const ggml_tensor * op);
+ bool tesla_norm_mul_supported(const ggml_tensor * norm, const ggml_tensor * mul);
+@@ -850,7 +850,7 @@ static bool tesla_x8_matrix_view(const ggml_tensor *t, const ggml_tensor *owner)
+            (size_t)t->ne[1] <= (ggml_nbytes(owner)-t->view_offs)/row;
+ }
+ 
+-static bool tesla_operand_layouts_ok(const ggml_tensor *op) {
++static bool tesla_operand_layouts_ok(const ggml_tensor *op, bool dispatch = false) {
+     switch (op->op) {
+         case GGML_OP_NONE: case GGML_OP_VIEW: case GGML_OP_RESHAPE:
+         case GGML_OP_TRANSPOSE: case GGML_OP_PERMUTE: return true;
+@@ -862,7 +862,8 @@ static bool tesla_operand_layouts_ok(const ggml_tensor *op) {
+         if (!t) continue;
+         const ggml_tensor *owner = tesla_owner(t);
+         if (tesla_x8_weight(owner)) {
+-            if (i != 0 || op->op != GGML_OP_MUL_MAT || !tesla_kquant_supported(op) ||
++            // Dispatch validates the K-quant shape after any alignment repair.
++            if (i != 0 || op->op != GGML_OP_MUL_MAT || (!dispatch && !tesla_kquant_supported(op)) ||
+                 !tesla_x8_matrix_view(t, owner)) return false;
+             continue;
+         }
+@@ -1107,7 +1108,7 @@ static bool tesla_q8_v9_enabled() {
+ // rv77: optional users (FA split) pass evict = false, so a VRAM squeeze falls back to the one-launch kernel instead of
+ // dropping every Q4_K sidecar for the rest of the process. Earlier launches on the legacy stream may still read the
+ // old buffer: sync before freeing it.
+-static uint64_t tesla_reserve_partial(tesla_backend_context &ctx, size_t bytes, bool evict = true) {
++static uint64_t tesla_reserve_partial(tesla_backend_context &ctx, size_t bytes, bool evict) {
+     if (bytes > ctx.splitk_bytes) {
+         uint64_t next = evict ? tesla_alloc_evicting(bytes) : tesla::alloc(bytes);
+         if (!next) return 0;
+@@ -1172,7 +1173,7 @@ bool tesla_fattn_launch_split(tesla_backend_context &ctx, tesla_fa_decode_params
+            tesla::launch("tesla_fa_decode_merge", p.fa.nq, planes, d, &p, sizeof(p));
+ }
+ 
+-bool tesla_splitk_decode(tesla_backend_context &ctx, const tesla_mul_mat_params &mm, const ggml_tensor *weight = nullptr) {
++bool tesla_splitk_decode(tesla_backend_context &ctx, const tesla_mul_mat_params &mm, const ggml_tensor *weight, bool allow_evict) {
+     tesla_q8_splitk_params p{};
+     p.mm = mm;
+     const bool kquant = mm.type0 == TESLA_TYPE_Q4_K;
+@@ -1203,7 +1204,7 @@ bool tesla_splitk_decode(tesla_backend_context &ctx, const tesla_mul_mat_params
+     // The driver submits to the legacy default stream. Keep this backend's
+     // scratch and the entire producer/consumer submission exclusive together.
+     std::lock_guard<std::mutex> lock(ctx.splitk_mutex);
+-    p.partial = tesla_reserve_partial(ctx, bytes);
++    p.partial = tesla_reserve_partial(ctx, bytes, allow_evict);
+     if (!p.partial) return false;
+     tesla_split_sidecar_params sc{};
+     bool sidecar = false;
+@@ -1246,6 +1247,259 @@ static void tesla_graph_write(const ggml_tensor *dst) {
+         { tesla::sync(); tesla_invalidate(buffer, (uintptr_t)dst->data, ggml_nbytes(dst)); }  // rv75: no free under in-flight kernels
+ }
+ 
++static bool tesla_regular_mm(tesla_backend_context &ctx, const ggml_tensor *node, bool allow_evict) {
++    const struct ggml_tensor * a = node->src[0];
++    const struct ggml_tensor * b = node->src[1];
++    tesla::weight_input weights;
++    if (!weights.prepare(a)) {
++        tesla_log_failure("ggml-tesla: weight preparation failed", tesla::last_error());
++        return false;
++    }
++    tesla_mul_mat_params p{};
++    p.src0 = weights.address;
++    p.src1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(b->data));
++    p.dst = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node->data));
++    p.nb01 = weights.nb1;
++    p.nb02 = weights.nb2;
++    p.nb03 = weights.nb3;
++    p.nb11 = static_cast<int64_t>(b->nb[1]);
++    p.nb12 = static_cast<int64_t>(b->nb[2]);
++    p.nb13 = static_cast<int64_t>(b->nb[3]);
++    p.nb1 = static_cast<int64_t>(node->nb[1]);
++    p.nb2 = static_cast<int64_t>(node->nb[2]);
++    p.nb3 = static_cast<int64_t>(node->nb[3]);
++    p.ncols_k = static_cast<int32_t>(a->ne[0]);
++    p.nrows = static_cast<int32_t>(a->ne[1]);
++    p.ncols_dst = static_cast<int32_t>(b->ne[1]);
++    p.ne02 = static_cast<int32_t>(a->ne[2]);
++    p.ne03 = static_cast<int32_t>(a->ne[3]);
++    p.ne12 = static_cast<int32_t>(b->ne[2]);
++    p.ne13 = static_cast<int32_t>(b->ne[3]);
++    p.type0 = static_cast<int32_t>(a->type);
++
++    // Packed prompt GEMM defaults on. An explicit 0/1 selects vector/GEMM for quant weights.
++    const char *gemm_setting = std::getenv("GGML_TESLA_GEMM");
++    const bool q5 = a->type == GGML_TYPE_Q5_0;
++    const bool use_gemm = gemm_setting ? std::strcmp(gemm_setting, "1") == 0 : (weights.packed || q5);
++    const bool floating = a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16;
++    const bool vector = b->ne[1] == 1 || !use_gemm || floating; // remaining float cases use MMV
++    static const int q8_version = [] {
++        const char *e = std::getenv("GGML_TESLA_Q8_DECODE");
++        if (e) return std::strcmp(e, "v1") == 0 ? 1 : std::strcmp(e, "v2") == 0 ? 2
++                    : std::strcmp(e, "v3") == 0 ? 3 : std::strcmp(e, "v6") == 0 ? 6
++                    : std::strcmp(e, "v8") == 0 ? 8
++                    : std::strcmp(e, "splitk") == 0 ? 54 : std::strcmp(e, "p58") == 0 ? 58
++                    : std::strcmp(e, "p56") == 0 ? 5 : std::strcmp(e, "p57") == 0 ? 7 : 4;
++        // Keep the previous explicit opt-out usable with old launch scripts.
++        const char *legacy = std::getenv("GGML_TESLA_Q8V2");
++        return legacy && std::strcmp(legacy, "0") == 0 ? 1 : 4;
++    }();
++    // 4 = auto (default): v3 only for K = 512 or 1024, v2 otherwise. Measured on the 9600 GT (p29/p29b):
++    // v3 11-13 GB/s vs v2 7.5-8.9 at K=1024 and +18% LFM2.5 generation, but 4.2 vs 6.9 GB/s at K=4608,
++    // and in Qwen2.5-0.5B (K=896) v3 cost 4-17% of generation although test_mmv timed it faster there.
++    // v6 (c50, fewer extraction ops; 28 B of ptxas spill) for K >= 2048 since p56: 3-14% faster than v2 at
++    // K = 2048-4864 in test_mmv, slower at K <= 1024; tg64 LFM2.5 Q8_0 +4.2%, Qwen3 +2.8%, Qwen2.5 +0.8%.
++    // Since p57 auto also takes v3 at K = 896: with small-grid Q8_0 decodes padded (p56), Qwen2.5-0.5B tg64
++    // 11.31 vs 10.77 tok/s; unpadded 10.59 (the p29 in-model loss was the c47/c49 launch-state effect).
++    // 5 = p56 (v2 at K = 896).
++    // Since p58 auto takes v8 (c52, single-pass rows, bit-identical to v3) at K = 896 and 1024: test_mmv 1.7x v3
++    // at 896 x 4864, 1.1x at 1024 x 4608; tg64 Qwen2.5 13.81 vs 11.34, Qwen3 12.27 vs 11.65, LFM2.5 Q8_0 27.32
++    // vs 25.58. 7 = p57 (v3 there).
++    // Since p60 auto (and splitk) split K >= 2048 into chunks of <= 1024 run by v8k plus a fixed-order reduce
++    // (c54): tg64 Qwen2.5 15.20 vs 13.88, Qwen3 12.95 vs 12.28, LFM2.5 Q8_0 29.5 vs 27.34 (p60a/p60b).
++    // 58 = p58 (v6 there).
++    if ((q8_version == 54 || q8_version == 4) && weights.packed && a->type == GGML_TYPE_Q8_0 &&
++        p.ncols_dst == 1 && p.ncols_k >= 2048) {
++        if (!tesla_splitk_decode(ctx, p, NULL, allow_evict)) {
++            tesla_log_failure("ggml-tesla: splitk decode failed", tesla::last_error());
++            return false;
++        }
++        return true;
++    }
++    const int version = q8_version == 54 || q8_version == 58 || (q8_version == 8 && p.ncols_k != 896 && p.ncols_k != 1024)
++        ? 4 : q8_version;
++    const bool v8_auto = version == 4 && (p.ncols_k == 896 || p.ncols_k == 1024);
++    const int q8_auto = v8_auto ? 8 : version == 4 || version == 5 || version == 7
++        ? ((p.ncols_k == 1024 || p.ncols_k == 512 || (version != 5 && p.ncols_k == 896)) ? 3
++           : p.ncols_k >= 2048 ? 6 : 2) : version;
++    const int decode = weights.packed && a->type == GGML_TYPE_Q8_0 && b->ne[1] == 1 ? q8_auto : 0;
++    const tesla_packed_gemm_config *gemm = nullptr;
++    if (!vector && weights.packed) gemm = &tesla_prompt_gemm(a->type, a->ne[1], b->ne[1], static_cast<uint64_t>(b->ne[2]) * static_cast<uint64_t>(b->ne[3]));
++    else if (!vector && q5) gemm = &tesla_q5_raw_gemm;
++    const tesla::q5_decode_choice *q5_vec = q5 && vector ? &tesla::q5_decode_kernels(TESLA_TYPE_Q5_0, weights.packed) : nullptr;
++    const char *kernel = q5_vec ? q5_vec->name(p.ncols_dst == 1, p.ncols_k)
++                       : gemm ? (q5 ? gemm->q5_name : a->type == GGML_TYPE_Q4_0 ? gemm->q4_name : gemm->q8_name)
++                       : decode == 8 ? (tesla_q8_v9_enabled() ? "tesla_mul_mat_vec_q8_0_packed_v9" : "tesla_mul_mat_vec_q8_0_packed_v8")
++                       : decode == 6 ? "tesla_mul_mat_vec_q8_0_packed_v6"
++                       : decode == 3 ? "tesla_mul_mat_vec_q8_0_packed_v3"
++                       : decode == 2 ? "tesla_mul_mat_vec_q8_0_packed_v2" : tesla_kernel_name(a->type, vector, weights.packed);
++    const uint64_t batch = static_cast<uint64_t>(b->ne[2]) * static_cast<uint64_t>(b->ne[3]);
++    const int rows = gemm ? gemm->rows : q5 ? TESLA_MMV_ROWS : (decode == 2 || decode == 6) ? TESLA_Q8V2_ROWS
++                     : vector ? (weights.packed ? TESLA_PACKED_MMV_ROWS : floating ? TESLA_MMV_ROWS : 1)
++                            : 32;
++    const int cols = gemm ? gemm->cols : 8;
++    const unsigned gx = q5_vec && q5_vec->window && p.ncols_dst == 1 ? tesla_q5_grid_x(p.ncols_k, p.nrows)
++        : (decode == 3 || decode == 8) ? tesla_q8v3_grid_x(p.ncols_k, p.nrows)
++        : (unsigned)std::min<int64_t>((a->ne[1] + rows - 1) / rows, 65535);
++    const unsigned gy = vector
++        ? static_cast<unsigned>(static_cast<uint64_t>(b->ne[1]) * batch)
++        : static_cast<unsigned>(((b->ne[1] + cols - 1) / cols) * batch);
++    const unsigned bx = gemm ? gemm->threads : vector ? 128u : 256u;
++    if (kernel != nullptr && vector && b->ne[1] == 1 && !tesla_decode_pad(gx, gy, p)) kernel = nullptr;
++    if (kernel == nullptr || !tesla::launch(kernel, gx, gy, bx, &p, sizeof(p))) {
++        tesla_log_failure("ggml-tesla: kernel launch failed", tesla::last_error());
++        return false;
++    }
++    return true;
++}
++
++enum tesla_mm_path { MM_FLOAT, MM_REGULAR, MM_KQUANT, MM_ATTN, MM_UNSUPPORTED };
++
++static tesla_mm_path tesla_select_mm(const ggml_tensor *op) {
++    if (tesla_float_gemm_supported(op)) return MM_FLOAT;
++    if (tesla_shape_supported(op))      return MM_REGULAR;
++    if (tesla_kquant_supported(op))     return MM_KQUANT;
++    if (tesla_attn_supported(op))       return MM_ATTN;
++    return MM_UNSUPPORTED;
++}
++
++static bool tesla_launch_mm(tesla_backend_context &ctx, const ggml_tensor *op, tesla_mm_path path, bool allow_evict = true) {
++    switch (path) {
++        case MM_FLOAT:   return tesla_float_gemm_compute(op);
++        case MM_REGULAR: return tesla_regular_mm(ctx, op, allow_evict);
++        case MM_KQUANT:  return tesla_kquant_compute(ctx, op, allow_evict);
++        case MM_ATTN:    return tesla_attn_compute(op);
++        default:         return false;
++    }
++}
++
++// One launch gathers or scatters every logical run. The plan is built only
++// after proving that both the view offsets and dense offsets fit the device ABI.
++static bool tesla_mm_copy(const tesla_byte_rows_params &p) {
++    const unsigned gx = std::min(65535u, 1u + (p.width-1)/128);
++    const unsigned gy = std::min(65535u, p.rows);
++    if (!tesla::launch("tesla_copy_byte_rows", gx, gy, 128, &p, sizeof(p))) return false;
++    const char *setting = std::getenv("GGML_TESLA_ALIGN_LOG");
++    if (setting && setting[0] == '1') GGML_LOG_INFO("ggml-tesla: MUL_MAT alignment copy\n");
++    return true;
++}
++
++static bool tesla_mm_align(ggml_tensor *original, ggml_tensor &aligned, size_t alignment,
++                           bool output, tesla_byte_rows_params &copy, bool &changed, int scalar_dim = -1) {
++    aligned = *original;
++    bool bad_stride = false;
++    for (int d = 0; d < 4; ++d) {
++        if (original->ne[d] < 1 || original->ne[d] > INT32_MAX) return false;
++        const size_t stride_align = d == scalar_dim ? 2 : alignment;
++        if (aligned.nb[d] % stride_align) {
++            if (d > 0 && original->ne[d] == 1) {
++                aligned.nb[d] = 0;
++                changed = true;
++            } else {
++                bad_stride = true;
++            }
++        }
++    }
++    if (!bad_stride && (uintptr_t)original->data % alignment == 0) return true;
++    if (tesla_packed_owner(original) || tesla_x8_weight(tesla_owner(original))) return false;
++
++    const size_t block = ggml_blck_size(original->type), unit = ggml_type_size(original->type);
++    if (original->ne[0] % block || (block > 1 && original->nb[0] != unit)) return false;
++    size_t bytes = unit, span = unit;
++    unsigned count[4];
++    for (int d = 0; d < 4; ++d) {
++        count[d] = (unsigned)original->ne[d];
++        if (d == 0) count[d] /= block;
++        // The remaining span budget bounds the product AND the following sum.
++        const unsigned steps = count[d]-1;
++        if (steps && original->nb[d] > (UINT32_MAX-span)/steps) return false;
++        span += steps*original->nb[d];
++        aligned.nb[d] = bytes;
++        if (bytes > UINT32_MAX/count[d]) return false;
++        bytes *= count[d];
++    }
++    const tesla_buffer_context *buffer = static_cast<const tesla_buffer_context *>(tesla_owner(original)->buffer->context);
++    copy.view = (uintptr_t)original->data;
++    if (copy.view < buffer->address || span > buffer->size ||
++        copy.view-buffer->address > buffer->size-span) return false;
++
++    // Fold the contiguous prefix. Skip singleton axes entirely, so their
++    // unused (possibly oversized) pitches never enter the 32-bit launch ABI.
++    copy.width = (unsigned)unit;
++    unsigned axes = 0;
++    for (int d = 0; d < 4; ++d) {
++        if (count[d] == 1) continue;
++        if (!axes && original->nb[d] == aligned.nb[d]) {
++            copy.width *= count[d];  // prefix of the checked dense product
++        } else {
++            if (axes < 3) copy.extent[axes] = count[d];
++            copy.pitch[axes++] = (unsigned)original->nb[d];
++        }
++    }
++    copy.rows = (unsigned)bytes/copy.width;
++    copy.scatter = output;
++    copy.dense = tesla::alloc(bytes);
++    const char *setting = std::getenv("GGML_TESLA_ALIGN_LOG");
++    if (setting && setting[0] == '1')
++        GGML_LOG_INFO("ggml-tesla: MUL_MAT alignment alloc %zu %s\n", bytes, copy.dense ? "ok" : "failed");
++    if (!copy.dense || (g_device.info.cc_major < 2 && copy.dense > UINT32_MAX-bytes)) return false;
++    aligned.data = (void *)(uintptr_t)copy.dense;
++    if (!aligned.view_src) aligned.view_src = original;
++    changed = true;
++    return true;
++}
++
++static bool tesla_staged_mm(tesla_backend_context &ctx, ggml_tensor *op) {
++    ggml_tensor *a = op->src[0], *b = op->src[1];
++    if (!a->data || !b->data || !op->data || b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
++        b->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
++    size_t weight_align;
++    switch (a->type) {
++        case GGML_TYPE_F32: weight_align = 4; break;
++        case GGML_TYPE_F16:
++        case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_0: case GGML_TYPE_Q5_0: case GGML_TYPE_Q8_0:
++            weight_align = 2; break;
++        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
++            weight_align = 1; break; // raw kernels accept byte offsets
++        default: return false;
++    }
++    ggml_tensor weights, activation, result;
++    tesla_byte_rows_params copy[3] = {};
++    bool changed = false;
++    bool ok = tesla_mm_align(b, activation, 4, false, copy[1], changed) &&
++              tesla_mm_align(op, result, 4, true, copy[2], changed);
++    if (ok) {
++        result.src[1] = &activation;
++        // Prefer the original weight. For example, a half-aligned weight
++        // suffices for float GEMM even when legacy attention would need pairs.
++        tesla_mm_path path = tesla_select_mm(&result);
++        if (path == MM_UNSUPPORTED) {
++            int scalar_dim = -1;
++            if (a->type == GGML_TYPE_F16 && (a->nb[0] != 2 || !ggml_is_contiguous(&activation))) {
++                weight_align = 4;
++                scalar_dim = a->nb[0] == 2 ? 0 : 1;
++            }
++            ok = tesla_mm_align(a, weights, weight_align, false, copy[0], changed, scalar_dim);
++            result.src[0] = &weights;
++            if (ok) path = tesla_select_mm(&result);
++        }
++        ok = ok && changed && path != MM_UNSUPPORTED;
++        for (int i = 0; ok && i < 2; ++i)
++            if (copy[i].dense) ok = tesla_mm_copy(copy[i]);
++        // A split-K workspace allocation can also encounter pressure from a
++        // live repair buffer. Preserve sidecars in that case as well.
++        const bool has_scratch = copy[0].dense || copy[1].dense || copy[2].dense;
++        if (ok) ok = tesla_launch_mm(ctx, &result, path, !has_scratch);
++        if (ok && copy[2].dense) ok = tesla_mm_copy(copy[2]);
++    }
++    // Fence partially submitted work on allocation or launch failure as well.
++    if (copy[0].dense || copy[1].dense || copy[2].dense) {
++        if (!tesla::sync()) ok = false;
++        for (int i = 0; i < 3; ++i) if (copy[i].dense) tesla::free(copy[i].dense);
++    }
++    return ok;
++}
++
+ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct ggml_cgraph * graph, graph_timing * timing) {
+     bool failed = g_tesla_io_failed;
+     const bool profiling = g_profile.on;
+@@ -1259,7 +1513,7 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+             continue;
+         }
+-        if (!tesla_operand_layouts_ok(node)) { failed = true; break; }
++        if (!tesla_operand_layouts_ok(node, true)) { failed = true; break; }
+         if (ggml_nelements(node) == 0) continue;  // no-op (see tesla_device_supports_op)
+         if (node->op != GGML_OP_NONE && node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW &&
+             node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) tesla_graph_write(node);
+@@ -1353,143 +1607,15 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+                 }
+                 break;
+             case GGML_OP_MUL_MAT: {
+-                // The tiled path consumes tensor byte strides directly, including transposed V's nb[0].
+-                if (tesla_float_gemm_supported(node)) {
+-                    if (!tesla_is_device_tensor(node->src[0]) || !tesla_is_device_tensor(node->src[1]) ||
+-                        !tesla_is_device_tensor(node) || !tesla_float_gemm_compute(node)) {
+-                        tesla_log_failure("ggml-tesla: float GEMM failed", tesla::last_error());
+-                        failed = true;
+-                    }
+-                    break;
+-                }
+-                // Attention layouts (permuted activations, transposed V): job c10. Only when the regular checks
+-                // reject the shape and the attention path accepts it.
+-                if (!tesla_shape_supported(node) && !tesla_kquant_supported(node) && tesla_attn_supported(node)) {
+-                    if (!tesla_attn_compute(node)) {
+-                        tesla_log_failure("ggml-tesla: attention MUL_MAT failed", tesla::last_error());
+-                        failed = true;
+-                    }
+-                    break;
+-                }
+-                if (node->src[0] != nullptr && (node->src[0]->type == GGML_TYPE_Q3_K || node->src[0]->type == GGML_TYPE_Q4_K ||
+-                    node->src[0]->type == GGML_TYPE_Q5_K || node->src[0]->type == GGML_TYPE_Q6_K)) {
+-                    if (!tesla_is_device_tensor(node->src[0]) || !tesla_is_device_tensor(node->src[1]) ||
+-                        !tesla_is_device_tensor(node) || !tesla_kquant_compute(ctx, node)) {
+-                        tesla_log_failure("ggml-tesla: K-quant MUL_MAT failed", tesla::last_error());
+-                        failed = true;
+-                    }
+-                    break;
+-                }
+-                if (!tesla_shape_supported(node) || !tesla_is_device_tensor(node->src[0]) ||
+-                    !tesla_is_device_tensor(node->src[1]) ||
++                if (!tesla_is_device_tensor(node->src[0]) || !tesla_is_device_tensor(node->src[1]) ||
+                     !tesla_is_device_tensor(node)) {
+-                    GGML_LOG_WARN("ggml-tesla: unsupported MUL_MAT reached graph_compute\n");
+                     failed = true;
+                     break;
+                 }
+-                const struct ggml_tensor * a = node->src[0];
+-                const struct ggml_tensor * b = node->src[1];
+-                tesla::weight_input weights;
+-                if (!weights.prepare(a)) {
+-                    tesla_log_failure("ggml-tesla: weight preparation failed", tesla::last_error());
++                const tesla_mm_path path = tesla_select_mm(node);
++                if (!(path == MM_UNSUPPORTED ? tesla_staged_mm(ctx, node) : tesla_launch_mm(ctx, node, path))) {
++                    tesla_log_failure("ggml-tesla: MUL_MAT failed", tesla::last_error());
+                     failed = true;
+-                    break;
+-                }
+-                tesla_mul_mat_params p{};
+-                p.src0 = weights.address;
+-                p.src1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(b->data));
+-                p.dst = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(node->data));
+-                p.nb01 = weights.nb1;
+-                p.nb02 = weights.nb2;
+-                p.nb03 = weights.nb3;
+-                p.nb11 = static_cast<int64_t>(b->nb[1]);
+-                p.nb12 = static_cast<int64_t>(b->nb[2]);
+-                p.nb13 = static_cast<int64_t>(b->nb[3]);
+-                p.nb1 = static_cast<int64_t>(node->nb[1]);
+-                p.nb2 = static_cast<int64_t>(node->nb[2]);
+-                p.nb3 = static_cast<int64_t>(node->nb[3]);
+-                p.ncols_k = static_cast<int32_t>(a->ne[0]);
+-                p.nrows = static_cast<int32_t>(a->ne[1]);
+-                p.ncols_dst = static_cast<int32_t>(b->ne[1]);
+-                p.ne02 = static_cast<int32_t>(a->ne[2]);
+-                p.ne03 = static_cast<int32_t>(a->ne[3]);
+-                p.ne12 = static_cast<int32_t>(b->ne[2]);
+-                p.ne13 = static_cast<int32_t>(b->ne[3]);
+-                p.type0 = static_cast<int32_t>(a->type);
+-
+-                // Packed prompt GEMM defaults on. An explicit 0/1 selects vector/GEMM for quant weights.
+-                const char *gemm_setting = std::getenv("GGML_TESLA_GEMM");
+-                const bool q5 = a->type == GGML_TYPE_Q5_0;
+-                const bool use_gemm = gemm_setting ? std::strcmp(gemm_setting, "1") == 0 : (weights.packed || q5);
+-                const bool floating = a->type == GGML_TYPE_F32 || a->type == GGML_TYPE_F16;
+-                const bool vector = b->ne[1] == 1 || !use_gemm || floating; // remaining float cases use MMV
+-                static const int q8_version = [] {
+-                    const char *e = std::getenv("GGML_TESLA_Q8_DECODE");
+-                    if (e) return std::strcmp(e, "v1") == 0 ? 1 : std::strcmp(e, "v2") == 0 ? 2
+-                                : std::strcmp(e, "v3") == 0 ? 3 : std::strcmp(e, "v6") == 0 ? 6
+-                                : std::strcmp(e, "v8") == 0 ? 8
+-                                : std::strcmp(e, "splitk") == 0 ? 54 : std::strcmp(e, "p58") == 0 ? 58
+-                                : std::strcmp(e, "p56") == 0 ? 5 : std::strcmp(e, "p57") == 0 ? 7 : 4;
+-                    // Keep the previous explicit opt-out usable with old launch scripts.
+-                    const char *legacy = std::getenv("GGML_TESLA_Q8V2");
+-                    return legacy && std::strcmp(legacy, "0") == 0 ? 1 : 4;
+-                }();
+-                // 4 = auto (default): v3 only for K = 512 or 1024, v2 otherwise. Measured on the 9600 GT (p29/p29b):
+-                // v3 11-13 GB/s vs v2 7.5-8.9 at K=1024 and +18% LFM2.5 generation, but 4.2 vs 6.9 GB/s at K=4608,
+-                // and in Qwen2.5-0.5B (K=896) v3 cost 4-17% of generation although test_mmv timed it faster there.
+-                // v6 (c50, fewer extraction ops; 28 B of ptxas spill) for K >= 2048 since p56: 3-14% faster than v2 at
+-                // K = 2048-4864 in test_mmv, slower at K <= 1024; tg64 LFM2.5 Q8_0 +4.2%, Qwen3 +2.8%, Qwen2.5 +0.8%.
+-                // Since p57 auto also takes v3 at K = 896: with small-grid Q8_0 decodes padded (p56), Qwen2.5-0.5B tg64
+-                // 11.31 vs 10.77 tok/s; unpadded 10.59 (the p29 in-model loss was the c47/c49 launch-state effect).
+-                // 5 = p56 (v2 at K = 896).
+-                // Since p58 auto takes v8 (c52, single-pass rows, bit-identical to v3) at K = 896 and 1024: test_mmv 1.7x v3
+-                // at 896 x 4864, 1.1x at 1024 x 4608; tg64 Qwen2.5 13.81 vs 11.34, Qwen3 12.27 vs 11.65, LFM2.5 Q8_0 27.32
+-                // vs 25.58. 7 = p57 (v3 there).
+-                // Since p60 auto (and splitk) split K >= 2048 into chunks of <= 1024 run by v8k plus a fixed-order reduce
+-                // (c54): tg64 Qwen2.5 15.20 vs 13.88, Qwen3 12.95 vs 12.28, LFM2.5 Q8_0 29.5 vs 27.34 (p60a/p60b).
+-                // 58 = p58 (v6 there).
+-                if ((q8_version == 54 || q8_version == 4) && weights.packed && a->type == GGML_TYPE_Q8_0 &&
+-                    p.ncols_dst == 1 && p.ncols_k >= 2048) {
+-                    if (!tesla_splitk_decode(ctx, p)) {
+-                        tesla_log_failure("ggml-tesla: splitk decode failed", tesla::last_error());
+-                        failed = true;
+-                    }
+-                    break;
+-                }
+-                const int version = q8_version == 54 || q8_version == 58 || (q8_version == 8 && p.ncols_k != 896 && p.ncols_k != 1024)
+-                    ? 4 : q8_version;
+-                const bool v8_auto = version == 4 && (p.ncols_k == 896 || p.ncols_k == 1024);
+-                const int q8_auto = v8_auto ? 8 : version == 4 || version == 5 || version == 7
+-                    ? ((p.ncols_k == 1024 || p.ncols_k == 512 || (version != 5 && p.ncols_k == 896)) ? 3
+-                       : p.ncols_k >= 2048 ? 6 : 2) : version;
+-                const int decode = weights.packed && a->type == GGML_TYPE_Q8_0 && b->ne[1] == 1 ? q8_auto : 0;
+-                const tesla_packed_gemm_config *gemm = nullptr;
+-                if (!vector && weights.packed) gemm = &tesla_prompt_gemm(a->type, a->ne[1], b->ne[1], static_cast<uint64_t>(b->ne[2]) * static_cast<uint64_t>(b->ne[3]));
+-                else if (!vector && q5) gemm = &tesla_q5_raw_gemm;
+-                const tesla::q5_decode_choice *q5_vec = q5 && vector ? &tesla::q5_decode_kernels(TESLA_TYPE_Q5_0, weights.packed) : nullptr;
+-                const char *kernel = q5_vec ? q5_vec->name(p.ncols_dst == 1, p.ncols_k)
+-                                   : gemm ? (q5 ? gemm->q5_name : a->type == GGML_TYPE_Q4_0 ? gemm->q4_name : gemm->q8_name)
+-                                   : decode == 8 ? (tesla_q8_v9_enabled() ? "tesla_mul_mat_vec_q8_0_packed_v9" : "tesla_mul_mat_vec_q8_0_packed_v8")
+-                                   : decode == 6 ? "tesla_mul_mat_vec_q8_0_packed_v6"
+-                                   : decode == 3 ? "tesla_mul_mat_vec_q8_0_packed_v3"
+-                                   : decode == 2 ? "tesla_mul_mat_vec_q8_0_packed_v2" : tesla_kernel_name(a->type, vector, weights.packed);
+-                const uint64_t batch = static_cast<uint64_t>(b->ne[2]) * static_cast<uint64_t>(b->ne[3]);
+-                const int rows = gemm ? gemm->rows : q5 ? TESLA_MMV_ROWS : (decode == 2 || decode == 6) ? TESLA_Q8V2_ROWS
+-                                 : vector ? (weights.packed ? TESLA_PACKED_MMV_ROWS : floating ? TESLA_MMV_ROWS : 1)
+-                                        : 32;
+-                const int cols = gemm ? gemm->cols : 8;
+-                const unsigned gx = q5_vec && q5_vec->window && p.ncols_dst == 1 ? tesla_q5_grid_x(p.ncols_k, p.nrows)
+-                    : (decode == 3 || decode == 8) ? tesla_q8v3_grid_x(p.ncols_k, p.nrows)
+-                    : (unsigned)std::min<int64_t>((a->ne[1] + rows - 1) / rows, 65535);
+-                const unsigned gy = vector
+-                    ? static_cast<unsigned>(static_cast<uint64_t>(b->ne[1]) * batch)
+-                    : static_cast<unsigned>(((b->ne[1] + cols - 1) / cols) * batch);
+-                const unsigned bx = gemm ? gemm->threads : vector ? 128u : 256u;
+-                if (kernel != nullptr && vector && b->ne[1] == 1 && !tesla_decode_pad(gx, gy, p)) kernel = nullptr;
+-                if (kernel == nullptr || !tesla::launch(kernel, gx, gy, bx, &p, sizeof(p))) {
+-                    tesla_log_failure("ggml-tesla: kernel launch failed", tesla::last_error());
+-                    failed = true;
+-                    break;
+                 }
+                 break;
+             }
+diff --git a/ggml/src/ggml-tesla/tesla-kernel-abi.h b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+index 3c76f14..f65b6fb 100644
+--- a/ggml/src/ggml-tesla/tesla-kernel-abi.h
++++ b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+@@ -3,7 +3,13 @@
+ 
+ #include <stdint.h>
+ 
+-#define TESLA_ABI_VERSION 21u  /* C97 changes the Q6_K row grid and retains the C95 entry. */
++#define TESLA_ABI_VERSION 23u  /* Byte-row copies now cover every plane in one launch. */
++
++typedef struct {
++    uint64_t dense, view;
++    uint32_t width, rows, extent[3], pitch[4], scatter;
++} tesla_byte_rows_params;
++typedef char tesla_check_byte_rows_size[(sizeof(tesla_byte_rows_params) == 56) ? 1 : -1];
+ 
+ #define TESLA_SMALLOPS_THREADS 128u
+ 
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+index 2d2d52b..17a01e0 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+@@ -171,7 +171,9 @@ extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_prompt32(tesla_fat
+     fa_prompt<32, TESLA_FA_ROWS_32>(p);
+ }
+ 
+-extern "C" __global__ __launch_bounds__(128, 3) void tesla_fa_prompt64(tesla_fattn_params p) {
++// #75: 3 CTAs/SM capped this kernel at 21 registers and spilled 8 B to (uncached) local memory, but its 6,916 B of
++// shared memory only lets 2 CTAs fit per SM anyway. 2 CTAs: 23 registers, 0 B local, same occupancy.
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_prompt64(tesla_fattn_params p) {
+     fa_prompt<64, TESLA_FA_ROWS_64>(p);
+ }
+ 
+diff --git a/ggml/src/ggml-tesla/tesla-kernels.cu b/ggml/src/ggml-tesla/tesla-kernels.cu
+index 8ee5581..8ebf68b 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels.cu
+@@ -21,3 +21,29 @@
+ #include "tesla-kernels-ssmconv.cu"
+ #include "tesla-kernels-concat.cu"
+ #include "tesla-kernels-cpystrided.cu"
++
++// Alignment repair. Each thread owns individual bytes, including at the ends
++// of rows. No word load or read/modify/write can touch a neighbor's storage.
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_copy_byte_rows(tesla_byte_rows_params p) {
++    const unsigned step = gridDim.x * blockDim.x;
++    for (unsigned row = blockIdx.y; row < p.rows; row += gridDim.y) {
++        unsigned index = row, off = 0;
++        #pragma unroll
++        for (int d = 0; d < 3; ++d) {
++            if (index) {
++                const unsigned outer = index / p.extent[d];
++                off += (index - outer * p.extent[d]) * p.pitch[d];
++                index = outer;
++            }
++        }
++        unsigned char *view = (unsigned char *)p.view + (off + index * p.pitch[3]);
++        unsigned char *dense = (unsigned char *)p.dense + row * p.width;
++        const unsigned char *src = p.scatter ? dense : view;
++        unsigned char *dst = p.scatter ? view : dense;
++        for (unsigned x = blockIdx.x * blockDim.x + threadIdx.x; x < p.width; x += step) {
++            dst[x] = src[x];
++            if (p.width - x <= step) break;
++        }
++        if (p.rows - row <= gridDim.y) break;
++    }
++}
+diff --git a/ggml/src/ggml-tesla/tesla-ops-kquant.cpp b/ggml/src/ggml-tesla/tesla-ops-kquant.cpp
+index 8946c81..25aa371 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-kquant.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-kquant.cpp
+@@ -113,7 +113,7 @@ static bool tesla_kq_stage_enabled(bool q4, unsigned n) {
+                              tesla::kernel_zero_local(TESLA_Q6_Q8S, 32);
+     return fits;
+ }
+-bool tesla_splitk_decode(tesla_backend_context &ctx, const tesla_mul_mat_params &mm, const ggml_tensor *weight);
++bool tesla_splitk_decode(tesla_backend_context &ctx, const tesla_mul_mat_params &mm, const ggml_tensor *weight, bool allow_evict);
+ 
+ // GGML_TESLA_WIDE_PAD=1: before a wide-K decode, launch an empty kernel with the same CTA count (c45: the wide
+ // kernels run ~1.2x slower unless the previous launch had the same grid).
+@@ -182,7 +182,7 @@ bool tesla_kquant_supported(const ggml_tensor *op) {
+     return col_tiles <= UINT32_MAX / batch;
+ }
+ 
+-bool tesla_kquant_compute(tesla_backend_context &ctx, const ggml_tensor *op) {
++bool tesla_kquant_compute(tesla_backend_context &ctx, const ggml_tensor *op, bool allow_evict) {
+     if (!tesla_kquant_supported(op)) return false;
+     const ggml_tensor *a=op->src[0], *b=op->src[1];
+     tesla_mul_mat_params p{};
+@@ -288,7 +288,7 @@ bool tesla_kquant_compute(tesla_backend_context &ctx, const ggml_tensor *op) {
+         // The existing reducer has one row per thread and a 32-bit batch byte offset.
+         if (split && p.nrows <= 65535*128 &&
+             (p.ne12-1)*(uint64_t)p.nb2 + (p.ne13-1)*(uint64_t)p.nb3 <= UINT32_MAX)
+-            return tesla_splitk_decode(ctx, p, a);
++            return tesla_splitk_decode(ctx, p, a, allow_evict);
+     }
+ 
+     if (a->type == GGML_TYPE_Q4_K && p.ncols_dst == 1 && !tesla_q4k_c69_enabled() &&
+@@ -418,7 +418,11 @@ bool tesla_kquant_compute(tesla_backend_context &ctx, const ggml_tensor *op) {
+     if (!prompt && p.ncols_k <= 1024 && p.ncols_dst == 1 && !tesla_any_pad(gx, gy, p)) return false;
+     if (sc.coeff.base) {
+         sc.mm = p;
+-        return tesla::launch(kernel, gx, gy, 128u, &sc, sizeof(sc));
++        if (!tesla::launch(kernel, gx, gy, 128u, &sc, sizeof(sc))) return false;
++        static const bool log = std::getenv("GGML_TESLA_ALIGN_LOG") && std::getenv("GGML_TESLA_ALIGN_LOG")[0] == '1';
++        if (log) GGML_LOG_INFO("ggml-tesla: sidecar launch %s %u %u 128 coeff=%llu\n",
++                               kernel, gx, gy, (unsigned long long)sc.coeff.base);
++        return true;
+     }
+     return tesla::launch(kernel, gx, gy, 128u, &p, sizeof(p));
+ }
+diff --git a/ggml/src/ggml-tesla/test/test_c99.h b/ggml/src/ggml-tesla/test/test_c99.h
+new file mode 100644
+index 0000000..21b51e1
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_c99.h
+@@ -0,0 +1,264 @@
++/* Included by the backend-linked test_mm. Exercise reservation, allocation,
++ * graph dispatch and buffer transfers through the public ggml entry points. */
++#include "ggml-alloc.h"
++#include "ggml-tesla.h"
++
++struct c99_layout {
++    unsigned a_off, b_off, dst_off;
++    unsigned a_pad, b_pad, dst_pad;
++    unsigned batches;  // zero uses the original 2-D case
++};
++
++struct c99_trace {
++    unsigned copies, allocations, built, sidecar_launches;
++    size_t last_alloc, failed_alloc;
++    char sidecar_launch[192];
++};
++
++static void c99_log(enum ggml_log_level level, const char *text, void *opaque) {
++    struct c99_trace *t = (struct c99_trace *)opaque;
++    size_t bytes;
++    char status[16];
++    (void)level;
++    if (strstr(text, "MUL_MAT alignment copy")) ++t->copies;
++    else if (sscanf(text, "ggml-tesla: MUL_MAT alignment alloc %zu %15s", &bytes, status) == 2) {
++        ++t->allocations;
++        t->last_alloc = bytes;
++        if (!strcmp(status, "failed")) t->failed_alloc = bytes;
++    } else if (strstr(text, "sidecar built ")) ++t->built;
++    else if (strstr(text, "sidecar launch ")) {
++        ++t->sidecar_launches;
++        snprintf(t->sidecar_launch, sizeof(t->sidecar_launch), "%s", text);
++    }
++    else fputs(text, stderr);
++}
++
++static int c99_compute(ggml_backend_t backend, ggml_backend_dev_t dev, enum ggml_type type,
++        int k, int m, int n, int raw_view, struct c99_layout layout, float *values, struct c99_trace *trace) {
++    const size_t row = ggml_row_size(type, k), ar = row + layout.a_pad;
++    const size_t br = 4*k + layout.b_pad, dr = 4*m + layout.dst_pad;
++    const int batches = layout.batches ? layout.batches : 1, rows = n*batches;
++    const size_t dest_size = (layout.dst_off + rows*dr + 19u) & ~(size_t)3;
++    struct ggml_init_params init = {32*ggml_tensor_overhead() + ggml_graph_overhead_custom(32, false), NULL, true};
++    struct ggml_context *ctx = ggml_init(init);
++    struct ggml_tensor *a;
++    if (raw_view) {
++        // An odd number of 32-weight blocks keeps a Q4_0/Q8_0 owner canonical.
++        struct ggml_tensor *owner = type == GGML_TYPE_F32
++            ? ggml_new_tensor_1d(ctx, type, (layout.a_off + (m-1)*ar + row + 3)/4)
++            : ggml_new_tensor_2d(ctx, type, k+ggml_blck_size(type), m+1);
++        a = ggml_view_2d(ctx, owner, k, m, ar, layout.a_off);
++    } else {
++        a = ggml_new_tensor_2d(ctx, type, k, m);
++    }
++    struct ggml_tensor *bo = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (layout.b_off+rows*br+7)/4);
++    struct ggml_tensor *b = ggml_view_3d(ctx, bo, k, n, batches, br, n*br, layout.b_off);
++    struct ggml_tensor *owner = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, dest_size/4);
++    struct ggml_tensor *dst = ggml_mul_mat(ctx, a, b);
++    dst->view_src = owner;
++    dst->view_offs = layout.dst_off;
++    dst->nb[1] = dr;
++    dst->nb[2] = n*dr;
++    dst->nb[3] = rows*dr;
++    struct ggml_cgraph *graph = ggml_new_graph_custom(ctx, 32, false);
++    ggml_build_forward_expand(graph, dst);
++    int failed = 1;
++    ggml_backend_buffer_t buffer = NULL;
++    float *input = (float *)malloc(sizeof(float)*k);
++    void *weight = malloc(row);
++    unsigned char *image = (unsigned char *)malloc(dest_size);
++    if (!input || !weight || !image || a->data || b->data || bo->data || dst->data) goto done;
++    // Stride violations are visible at admission. Test those separately by
++    // dispatching directly, without changing the scheduler's original answer.
++    const bool admitted = ggml_backend_dev_supports_op(dev, dst);
++    if (admitted != !(layout.a_pad % (type == GGML_TYPE_F32 ? 4 : 2) || layout.b_pad || layout.dst_pad % 4))
++        goto done;
++    buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    if (!buffer || (uintptr_t)b->data != (uintptr_t)bo->data+layout.b_off ||
++        (uintptr_t)dst->data != (uintptr_t)owner->data+layout.dst_off) goto done;
++    for (int i = 0; i < m; ++i) {
++        for (int j = 0; j < k; ++j) input[j] = (float)(((i*19+j*7)%103)-51)/31;
++        if (ggml_quantize_chunk(type, input, weight, 0, 1, k, NULL) != row) goto done;
++        ggml_backend_tensor_set(a, weight, i*ar, row);
++    }
++    for (int i = 0; i < rows; ++i) {
++        for (int j = 0; j < k; ++j) input[j] = (float)(((i*3+j*13)%97)-48)/37;
++        ggml_backend_tensor_set(b, input, i*br, 4*k);
++    }
++    // Unwritten result words are NaNs; guard bytes must retain the same fill.
++    ggml_backend_tensor_memset(owner, 0xff, 0, dest_size);
++    trace->copies = trace->allocations = 0;
++    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) goto done;
++    ggml_backend_tensor_get(owner, image, 0, dest_size);
++    for (size_t i = 0; i < dest_size; ++i) {
++        const size_t off = i-layout.dst_off;
++        if (i >= layout.dst_off && off/dr < (size_t)rows && off%dr < 4u*m) continue;
++        if (image[i] != 0xff) { fprintf(stderr, "C99 guard changed at byte %zu\n", i); goto done; }
++    }
++    for (int i = 0; i < rows; ++i) memcpy(values+i*m, image+layout.dst_off+i*dr, 4*m);
++    failed = 0;
++done:
++    free(image); free(weight); free(input);
++    if (buffer) ggml_backend_buffer_free(buffer);
++    ggml_free(ctx);
++    return failed;
++}
++
++static int c99_pair(ggml_backend_t backend, ggml_backend_dev_t dev, enum ggml_type type,
++        int k, int m, int n, int raw_view, struct c99_layout layout, struct c99_trace *trace) {
++    struct c99_layout aligned = {0};
++    aligned.batches = layout.batches;
++    const size_t bytes = sizeof(float)*(size_t)m*n*(layout.batches ? layout.batches : 1);
++    float *ref = (float *)malloc(bytes), *out = (float *)malloc(bytes);
++    const unsigned expected = !!(layout.a_off || layout.a_pad) + !!(layout.b_off || layout.b_pad)
++                            + !!(layout.dst_off || layout.dst_pad);
++    int failed = !ref || !out || c99_compute(backend, dev, type, k,m,n, raw_view, aligned, ref, trace)
++        || trace->copies || trace->allocations || c99_compute(backend, dev, type, k,m,n, raw_view, layout, out, trace)
++        || trace->copies != expected || trace->allocations != expected || memcmp(ref, out, bytes);
++    if (!failed) {
++        int nonzero = 0;
++        for (size_t i = 0; i < bytes/sizeof(float); ++i) { if (!isfinite(ref[i])) failed = 1; nonzero |= ref[i] != 0; }
++        if (!nonzero) failed = 1;
++    }
++    printf("C99 %s K=%d M=%d N=%d offsets=%u/%u/%u padding=%u/%u/%u copies=%u expected=%u %s\n",
++           ggml_type_name(type),k,m,n,layout.a_off,layout.b_off,layout.dst_off,
++           layout.a_pad,layout.b_pad,layout.dst_pad,trace->copies,expected,failed ? "FAIL" : "PASS");
++    free(out); free(ref);
++    return failed;
++}
++
++// The malformed pitches are installed after allocation, so neither ggml view
++// construction nor its transfer helpers can touch an unchecked row.
++static int c99_bad_span(ggml_backend_t backend, struct c99_trace *trace) {
++    struct ggml_init_params init = {16*ggml_tensor_overhead()+ggml_graph_overhead_custom(16, false), NULL, true};
++    struct ggml_context *ctx = ggml_init(init);
++    struct ggml_tensor *owner = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3*256+1);
++    struct ggml_tensor *a = ggml_view_2d(ctx, owner, 256, 3, 1024, 2);
++    struct ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
++    struct ggml_tensor *dst = ggml_mul_mat(ctx, a, b);
++    struct ggml_cgraph *graph = ggml_new_graph_custom(ctx, 16, false);
++    ggml_build_forward_expand(graph, dst);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    int failed = !buf;
++    // Product overflow, final addition overflow, and a representable span beyond the arena.
++    const size_t pitches[] = {SIZE_MAX/2+1, SIZE_MAX/2-127, 1u<<20};
++    for (unsigned i = 0; !failed && i < sizeof(pitches)/sizeof(pitches[0]); ++i) {
++        unsigned char guard[12];
++        ggml_backend_tensor_memset(dst, 0xa5, 0, sizeof(guard));
++        a->nb[1] = pitches[i];
++        trace->copies = trace->allocations = 0;
++        failed = ggml_backend_graph_compute(backend, graph) != GGML_STATUS_FAILED ||
++                 trace->copies || trace->allocations;
++        a->nb[1] = 1024;
++        ggml_backend_tensor_get(dst, guard, 0, sizeof(guard));
++        for (unsigned j = 0; j < sizeof(guard); ++j) if (guard[j] != 0xa5) failed = 1;
++    }
++    if (buf) ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    printf("C99 checked weight spans %s\n", failed ? "FAIL" : "PASS");
++    return failed;
++}
++
++// A view broadcasts one physical activation row. Its valid dense repair is
++// 2 GiB, larger than the entire target card, while its resident graph is small.
++static int c99_repair_oom(ggml_backend_t backend, struct c99_trace *trace) {
++    const int k = 65536, n = 8192;
++    struct ggml_init_params init = {16*ggml_tensor_overhead()+ggml_graph_overhead_custom(16, false), NULL, true};
++    struct ggml_context *ctx = ggml_init(init);
++    struct ggml_tensor *a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
++    struct ggml_tensor *owner = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k+1);
++    struct ggml_tensor *b = ggml_view_2d(ctx, owner, k, n, 0, 2);
++    struct ggml_tensor *dst = ggml_mul_mat(ctx, a, b);
++    struct ggml_cgraph *graph = ggml_new_graph_custom(ctx, 16, false);
++    ggml_build_forward_expand(graph, dst);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    trace->copies = trace->failed_alloc = 0;
++    int failed = !buf || ggml_backend_graph_compute(backend, graph) != GGML_STATUS_FAILED ||
++                 trace->copies || trace->failed_alloc != (size_t)4*k*n;
++    if (buf) ggml_backend_buffer_free(buf);
++    ggml_free(ctx);
++    return failed;
++}
++
++static int c99_sidecar(ggml_backend_t backend, ggml_backend_dev_t dev, struct c99_trace *trace) {
++    struct ggml_init_params init = {16*ggml_tensor_overhead()+ggml_graph_overhead_custom(16, false), NULL, true};
++    struct ggml_context *ctx = ggml_init(init);
++    struct ggml_tensor *a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 1024, 1024);
++    struct ggml_tensor *b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1024);
++    struct ggml_tensor *dst = ggml_mul_mat(ctx, a, b);
++    struct ggml_cgraph *graph = ggml_new_graph_custom(ctx, 16, false);
++    ggml_build_forward_expand(graph, dst);
++    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
++    int failed = !buf;
++    if (buf) {
++        char first[sizeof(trace->sidecar_launch)];
++        const struct c99_layout shifted = {0,2,0,0,0,0};
++        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ggml_backend_buffer_clear(buf, 0);
++        trace->built = trace->sidecar_launches = trace->copies = trace->allocations = 0;
++        failed = ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS ||
++                 trace->built != 1 || trace->sidecar_launches != 1 || trace->copies || trace->allocations ||
++                 !strstr(trace->sidecar_launch, "tesla_mul_mat_vec_q4_k_packed_v11_sidecar ");
++        memcpy(first, trace->sidecar_launch, sizeof(first));
++        if (!failed) failed = c99_pair(backend, dev, GGML_TYPE_F32, 256,2,1, 1, shifted, trace)
++                           || c99_repair_oom(backend, trace);
++        trace->copies = trace->allocations = 0;
++        if (!failed) failed = ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS ||
++                              trace->built != 1 || trace->sidecar_launches != 2 || trace->copies || trace->allocations ||
++                              strcmp(first, trace->sidecar_launch);
++        ggml_backend_buffer_free(buf);
++    }
++    ggml_free(ctx);
++    printf("C99 aligned sidecar before/after repair and scratch OOM %s\n", failed ? "FAIL" : "PASS");
++    return failed;
++}
++
++static int c99_run(void) {
++    const enum ggml_type types[] = {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_Q4_K};
++    const struct c99_layout b2 = {0,2,0,0,0,0}, b6 = {0,6,0,0,0,0};
++    const struct c99_layout dst = {0,0,2,0,0,0}, both = {0,6,2,0,0,0};
++    const struct c99_layout all = {1,6,2,0,0,0}, strides = {0,0,0,1,1,3};
++    struct c99_trace trace = {0};
++    ggml_log_callback previous;
++    void *opaque;
++    ggml_log_get(&previous, &opaque);
++    if (setenv("GGML_TESLA_ALIGN_LOG", "1", 1) || setenv("GGML_TESLA_Q4K_SIDECAR", "1", 1) ||
++        setenv("GGML_TESLA_SIDECAR_LOG", "1", 1)) return 1;
++    ggml_backend_reg_t reg = ggml_backend_tesla_reg();
++    if (!ggml_backend_reg_dev_count(reg)) { fputs("C99 requires Tesla\n", stderr); return 1; }
++    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
++    ggml_backend_t backend = ggml_backend_dev_init(dev, NULL);
++    if (!backend) return 1;
++    ggml_log_set(c99_log, &trace);
++    int failed = 0;
++    for (unsigned t = 0; t < sizeof(types)/sizeof(types[0]); ++t) {
++        failed |= c99_pair(backend, dev, types[t], 256,17,1, 0, b2, &trace);
++        failed |= c99_pair(backend, dev, types[t], 256,17,3, 0, b2, &trace);
++        failed |= c99_pair(backend, dev, types[t], 256,17,3, 0, b6, &trace);
++        failed |= c99_pair(backend, dev, types[t], 256,17,3, 0, dst, &trace);
++        if (types[t] != GGML_TYPE_Q4_K) {
++            failed |= c99_pair(backend, dev, types[t], 256,17,3, 1, all, &trace);
++            failed |= c99_pair(backend, dev, types[t], 256,17,3, 1, strides, &trace);
++        }
++    }
++    failed |= c99_pair(backend, dev, GGML_TYPE_F16, 256,17,8, 0, both, &trace);
++    // Under the default selectors these overlap the lifetime of split-K and K-quant staging.
++    failed |= c99_pair(backend, dev, GGML_TYPE_Q8_0, 2048,67,1, 0, both, &trace);
++    failed |= c99_pair(backend, dev, GGML_TYPE_Q4_K, 256,1024,32, 0, both, &trace);
++    const struct c99_layout sparse = {2,0,0,(256u<<20)-1024,0,0};
++    const struct c99_layout half = {1,0,0,0,0,0};
++    const struct c99_layout padded = {0,2,0,0,4,0};
++    const struct c99_layout batched = {0,0,2,0,0,4,2};
++    failed |= c99_bad_span(backend, &trace);
++    failed |= c99_pair(backend, dev, GGML_TYPE_F32, 256,2,1, 1, sparse, &trace);
++    if (trace.last_alloc != 2048) { fprintf(stderr, "C99 sparse weight allocated %zu bytes\n", trace.last_alloc); failed = 1; }
++    failed |= c99_pair(backend, dev, GGML_TYPE_F16, 257,3,1, 1, half, &trace);
++    if (trace.last_alloc != 1542) { fprintf(stderr, "C99 F16 weight allocated %zu bytes\n", trace.last_alloc); failed = 1; }
++    failed |= c99_pair(backend, dev, GGML_TYPE_Q8_0, 256,17,3, 0, padded, &trace);
++    failed |= c99_pair(backend, dev, GGML_TYPE_F32, 256,17,3, 0, batched, &trace);
++    failed |= c99_sidecar(backend, dev, &trace);
++    ggml_backend_free(backend);
++    ggml_log_set(previous, opaque);
++    puts(failed ? "TEST_MM C99 FAIL" : "TEST_MM C99 PASS");
++    return failed;
++}
+diff --git a/ggml/src/ggml-tesla/test/test_mm.c b/ggml/src/ggml-tesla/test/test_mm.c
+index 1b8b7a8..9437146 100644
+--- a/ggml/src/ggml-tesla/test/test_mm.c
++++ b/ggml/src/ggml-tesla/test/test_mm.c
+@@ -658,7 +658,8 @@ static int c79_run(CUmodule mod, int c95) {
+ #include "test_c83.h"
+ 
+ static int run_mm(int argc, char **argv, int c75, int c77, int c79, int c80, int c81, int c83, int c92, int c95, int c96, int c97) {
+-    if (argc != 2 && !c75 && !c77 && !c79 && !c80 && !c81 && !c83 && !c92 && !c95 && !c96 && !c97) { fprintf(stderr, "usage: %s module.ptx-or-cubin [--c75|--c77|--c79|--c80|--c81|--c83|--c92|--c95|--c96|--c97]\n", argv[0]); return 2; }
++    const int c99 = argc == 3 && strcmp(argv[2], "--c99") == 0;
++    if (argc != 2 && !c75 && !c77 && !c79 && !c80 && !c81 && !c83 && !c92 && !c95 && !c96 && !c97 && !c99) { fprintf(stderr, "usage: %s module.ptx-or-cubin [--c75|--c77|--c79|--c80|--c81|--c83|--c92|--c95|--c96|--c97|--c99]\n", argv[0]); return 2; }
+     lib = dlopen("libcuda.so.1", RTLD_NOW);
+     if (!lib) { fprintf(stderr, "dlopen libcuda.so.1: %s\n", dlerror()); return 2; }
+     if (load_driver() != 0) return 2;
+@@ -677,6 +678,17 @@ static int run_mm(int argc, char **argv, int c75, int c77, int c79, int c80, int
+     if (version != TESLA_ABI_VERSION) { fprintf(stderr, "ABI version mismatch: module=%u host=%u\n", version, TESLA_ABI_VERSION); return 1; }
+     printf("device=%s ABI=%u module=%s\n", name, version, argv[1]);
+ 
++    if (c99) {
++        CUfunction fn;
++        int regs, local;
++        LOAD(pFuncGetAttribute, "cuFuncGetAttribute");
++        CHECK(pModuleGetFunction(&fn, mod, "tesla_copy_byte_rows"));
++        CHECK(pFuncGetAttribute(&regs, 4, fn));
++        CHECK(pFuncGetAttribute(&local, 3, fn));
++        printf("C99 tesla_copy_byte_rows registers=%d local_bytes=%d\n", regs, local);
++        pModuleUnload(mod); pCtxDestroy(ctx); free(image);
++        return regs <= 0 || regs > 32 || local != 0;
++    }
+     if (c80) {
+         LOAD(pFuncGetAttribute, "cuFuncGetAttribute");
+         int failed = check_c80(mod, 0);
+@@ -721,7 +733,20 @@ static int run_mm(int argc, char **argv, int c75, int c77, int c79, int c80, int
+     return failures ? 1 : 0;
+ }
+ 
++#ifdef TESLA_TEST_BACKEND
++#include "test_c99.h"
++#endif
++
+ int main(int argc, char **argv) {
++    if ((argc == 2 || argc == 3) && strcmp(argv[argc-1], "--c99") == 0) {
++#ifdef TESLA_TEST_BACKEND
++        if (argc == 3 && run_mm(argc, argv, 0,0,0,0,0,0,0,0,0,0)) return 1;
++        return c99_run();
++#else
++        fprintf(stderr, "--c99 requires the backend-linked test_mm build (see REPORT.md)\n");
++        return 2;
++#endif
++    }
+     const int c75 = argc == 3 && strcmp(argv[2], "--c75") == 0;
+     const int c77 = argc == 3 && strcmp(argv[2], "--c77") == 0;
+     const int c79 = argc == 3 && strcmp(argv[2], "--c79") == 0;
