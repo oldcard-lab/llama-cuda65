@@ -53,7 +53,7 @@ is why even a few layers on the card help.
 | Model | pp128 | tg | Notes |
 |---|---|---|---|
 | LFM2.5-350M Q8_0 | 111.7 | ~31 | 128-thread Q8_0 prompt tile |
-| LFM2.5-350M Q4_K_M | 92.0 | 37.3 (depth 0), 24.2 at depth 4096 | pp512 at ub512: 97.2 |
+| LFM2.5-350M Q4_K_M | 93.5 | 37.3 (depth 0), 24.2 at depth 4096 | pp512 at ub512: 97.9 |
 | Qwen2.5-0.5B-Instruct Q8_0 | 62.0 | ~13.6 at depth 512 | |
 | Qwen3-0.6B Q8_0 | 42.8 | 13.6 | |
 
@@ -68,6 +68,7 @@ is why even a few layers on the card help.
 | Faster Q5_0 / Q5_K decodes | Q5 model decode +13-29% |
 | Q8_0 128-thread prompt tile (8 warps per SM, 31 registers) | Q8_0 prompt +18-39%; whisper small.en encode 13.9 -> 12.1 s |
 | K-quant weights dequantized once per matmul, then a 128-thread tile | Q6_K prompt GEMM 1.16-1.46x at N >= 128, Q4_K +8-12% at N = 512; LFM2.5 Q4_K_M pp128 +5%, pp512 +8% |
+| Coalesced Q4_K staging (2.6x faster staging) | LFM2.5 Q4_K_M vs no staging: ub32 +3.9%, ub128 +6.7%, pp512 +8.8% |
 | Tiled and split-KV flash-attention decode | LFM2.5 decode at depth 2048 26.2 -> 30.1 |
 
 ## What did not work (kept for reference)
