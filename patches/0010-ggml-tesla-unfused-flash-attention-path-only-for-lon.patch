@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Fri, 11 Dec 2026 15:53:22 -0600
+Subject: [PATCH 10/10] ggml-tesla: unfused flash-attention path only for
+ longer prompts
+
+The unfused head-size-64 attention path now runs only when an op has at
+least 256 queries, or at least 128 queries with 1024 or more keys. Shorter
+prompts use the previous kernel again: on the GeForce 9600 GT the unfused
+path lost up to 6% at 64 queries and wins from about 256. Whisper encoding
+keeps its gain; LLM prefill of 512 tokens is up to 3.7% faster at depth 2048.
+---
+ ggml/src/ggml-tesla/tesla-ops-fattn.cpp      | 4 +++-
+ ggml/src/ggml-tesla/test/test_fa_unfused.cpp | 7 ++++---
+ 2 files changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+index 738ae7b..08afcab 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+@@ -370,7 +370,9 @@ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op) {
+     }();
+     // A half-warp reads one sector: 16 words at d=32, 16 word pairs otherwise.
+     const unsigned d = unsigned(q->ne[0]);
+-    if (d == 64 && rows == 16 && p.nq >= 64) {
++    // c107 (#75): measured crossover on the card (LFM2.5 pp64/128/512 at depth 0-2048): the unfused path loses
++    // up to 6% at 64 queries and wins from 256 queries, or from 128 queries once there are >= 1024 keys.
++    if (d == 64 && rows == 16 && (p.nq >= 256 || (p.nq >= 128 && p.nk >= 1024))) {
+         static const bool enabled = fa_unfused_enabled();
+         if (enabled) return tesla_fattn_reserve_and_launch(ctx, p, unsigned(q->ne[3]));
+     }
+diff --git a/ggml/src/ggml-tesla/test/test_fa_unfused.cpp b/ggml/src/ggml-tesla/test/test_fa_unfused.cpp
+index 9f02bb1..1bebec8 100644
+--- a/ggml/src/ggml-tesla/test/test_fa_unfused.cpp
++++ b/ggml/src/ggml-tesla/test/test_fa_unfused.cpp
+@@ -236,8 +236,9 @@ static bool check_constant(ggml_tensor *t, float expected, float tolerance = 0)
+ // nk=2: logits [0,-200], V component [1,NaN] or [1,+Inf].
+ // nk=1: scaling Q gives -256; applying the same scale to K overflows.
+ static bool numeric_edge(ggml_backend_t backend, ggml_backend_dev_t dev, int nk, float zero_weight_v) {
++    const int rows = 256;  // c107: the unfused route needs nq >= 256 at small nk
+     ggml_context *ctx = ggml_init({2*1024*1024, NULL, true});
+-    ggml_tensor *q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 64);
++    ggml_tensor *q = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, rows);
+     ggml_tensor *k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D, nk);
+     ggml_tensor *v = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, D, nk);
+     ggml_tensor *fa = ggml_flash_attn_ext(ctx, q, k, v, NULL, nk == 1 ? std::ldexp(1.f,120) : 1.f, 0, 0);
+@@ -246,8 +247,8 @@ static bool numeric_edge(ggml_backend_t backend, ggml_backend_dev_t dev, int nk,
+     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+     bool ok = buffer && ggml_backend_dev_supports_op(dev, fa);
+     if (ok) {
+-        std::vector<float> query(64*D, 0.f);
+-        for (int row = 0; row < 64; ++row) query[row*D] = nk == 1 ? std::ldexp(1.f,-120) : 1.f;
++        std::vector<float> query(rows*D, 0.f);
++        for (int row = 0; row < rows; ++row) query[row*D] = nk == 1 ? std::ldexp(1.f,-120) : 1.f;
+         std::vector<ggml_fp16_t> key(nk*D, 0), value(nk*D, ggml_fp32_to_fp16(1.f));
+         key[(nk-1)*D] = ggml_fp32_to_fp16(nk == 1 ? -256.f : -200.f);
+         if (nk == 2) value[D] = ggml_fp32_to_fp16(zero_weight_v);

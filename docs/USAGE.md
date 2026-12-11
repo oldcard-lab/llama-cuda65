@@ -100,6 +100,6 @@ Each new kernel has an off switch that restores the previous path, for bisecting
 `GGML_TESLA_Q5_0_DECODE=old`, `GGML_TESLA_FA_DECODE=old`, `GGML_TESLA_KQ_STAGE=0`, `GGML_TESLA_Q4K_SIDECAR=1` (opt in).
 `GGML_TESLA_KQ_STAGE_MIN_N` (default 32) and `GGML_TESLA_KQ_STAGE_MB` (default 16) tune the K-quant staging;
 `GGML_TESLA_KQ_STAGE_PRODUCER=old` selects the previous staging kernels (and a default of 64).
-`GGML_TESLA_FA_UNFUSED=0` runs head-64 prompt attention in one kernel again, and `GGML_TESLA_FA_ROWS16=0` makes that
+`GGML_TESLA_FA_UNFUSED=0` runs head-64 prompt attention (from 256 queries, or 128 with >= 1024 keys) in one kernel again, and `GGML_TESLA_FA_ROWS16=0` makes that
 kernel use 8 query rows per block; `GGML_TESLA_FA_TRACE=1` prints the plan chosen for each unfused attention op.
 `GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.

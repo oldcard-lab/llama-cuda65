@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Fri, 11 Dec 2026 14:14:12 -0600
-Subject: [PATCH 9/9] ggml-tesla: unfused flash-attention prompt path for head
- size 64
+Subject: [PATCH 09/10] ggml-tesla: unfused flash-attention prompt path for
+ head size 64
 
 Prompts of 64 or more queries with head size 64 and F16 K/V now run
 attention as separate steps: K and V are converted to F32 once per group of
