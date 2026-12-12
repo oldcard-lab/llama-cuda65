@@ -73,6 +73,7 @@ is why even a few layers on the card help.
 | Misaligned MUL_MAT operands repaired at dispatch; FA head-64 prompt kernel without local memory | no failures on odd-offset views; results and speed unchanged (whisper ~1% faster) |
 | FA head-64 prompt kernel: 16 query rows per block (staging shared by twice the rows) | prompt attention -14%; whisper small.en encode 11.9 -> 11.5 s, transcripts identical |
 | Unfused FA prompt path for head size 64 (F32 matrix multiplies + row softmax, sized to free VRAM), from 256 queries | attention -27%; whisper small.en encode 11.4 -> 10.6 s, base.en 3.7 -> 3.4 s; LLM pp512 +3.7% at depth 2048, short prompts unchanged |
+| Q8_0 decode: faster kernel also at K = 640 | gemma-3-270m generation 15.5 -> 16.3 tok/s, same text |
 | Tiled and split-KV flash-attention decode | LFM2.5 decode at depth 2048 26.2 -> 30.1 |
 
 ## What did not work (kept for reference)

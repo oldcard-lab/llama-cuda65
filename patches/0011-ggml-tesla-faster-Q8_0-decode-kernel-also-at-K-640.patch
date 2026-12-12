@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Fri, 11 Dec 2026 23:31:49 -0600
+Subject: [PATCH 11/11] ggml-tesla: faster Q8_0 decode kernel also at K = 640
+
+Q8_0 matrix-vector products with 640 inputs per row (the gemma-3 output
+projection) now use the same kernel as K = 512, 896 and 1024. On the
+GeForce 9600 GT gemma-3-270m generates 4.8% faster with the same text.
+GGML_TESLA_Q8_K640=0 restores the previous kernel; an explicit
+GGML_TESLA_Q8_DECODE keeps its own selection.
+---
+ ggml/src/ggml-tesla/ggml-tesla.cpp | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-tesla/ggml-tesla.cpp b/ggml/src/ggml-tesla/ggml-tesla.cpp
+index 564cb4e..cdf104f 100644
+--- a/ggml/src/ggml-tesla/ggml-tesla.cpp
++++ b/ggml/src/ggml-tesla/ggml-tesla.cpp
+@@ -1366,8 +1366,17 @@ static bool tesla_regular_mm(tesla_backend_context &ctx, const ggml_tensor *node
+     const int version = q8_version == 54 || q8_version == 58 || (q8_version == 8 && p.ncols_k != 896 && p.ncols_k != 1024)
+         ? 4 : q8_version;
+     const bool v8_auto = version == 4 && (p.ncols_k == 896 || p.ncols_k == 1024);
++    // c109: auto also takes v3 at K = 640 (gemma-3 640 x 262144 output projection: 31.1 -> 28.6 ms per call,
++    // gemma-3-270m generation 15.54 -> 16.28 tok/s, same greedy text; MUL_MAT 1144/1144 with v3 forced).
++    // GGML_TESLA_Q8_K640=0 restores v2 there. Any explicit GGML_TESLA_Q8_DECODE keeps its previous selection
++    // (p58/splitk/v8 resolve to version 4 at K = 640 and must stay on v2; review r109).
++    static const bool k640 = [] {
++        const char *e = std::getenv("GGML_TESLA_Q8_K640");
++        return (!e || std::strcmp(e, "0") != 0) && !std::getenv("GGML_TESLA_Q8_DECODE");
++    }();
+     const int q8_auto = v8_auto ? 8 : version == 4 || version == 5 || version == 7
+-        ? ((p.ncols_k == 1024 || p.ncols_k == 512 || (version != 5 && p.ncols_k == 896)) ? 3
++        ? ((p.ncols_k == 1024 || p.ncols_k == 512 || (version != 5 && p.ncols_k == 896) ||
++            (version == 4 && k640 && p.ncols_k == 640)) ? 3
+            : p.ncols_k >= 2048 ? 6 : 2) : version;
+     const int decode = weights.packed && a->type == GGML_TYPE_Q8_0 && b->ne[1] == 1 ? q8_auto : 0;
+     const tesla_packed_gemm_config *gemm = nullptr;

@@ -5,44 +5,48 @@
   "patches": [
     {
       "file": "0001-ggml-ggml-tesla-backend-for-compute-capability-1.x-N.patch",
-      "sha256": "cf04f420081523af7eef622d48dc65a2c50f9f086a310bf46f1e226765e1ed8c"
+      "sha256": "78b66ef32eb151b9d8a6a2b94f8dbd315ee10fa69ce2f1695ff36978022d9a00"
     },
     {
       "file": "0002-tests-flash-attention-head-size-32-cases-for-test-ba.patch",
-      "sha256": "8a4cb65428e5a9618e631d9c571e8711e3b3ae9c939dc910bece244a866ad580"
+      "sha256": "a4cbb7767c85529c5a4589558254e47e0a087af3b50874aeecd434a671d912dd"
     },
     {
       "file": "0003-common-FunctionGemma-tool-call-parser.patch",
-      "sha256": "c688d27e6b52a9bc06e7896f06ae359c5c36aad8c08691b9ecf9fdfa6f2a48e8"
+      "sha256": "221220ba26d60e3d5448876c5194120afd8234ec043c4d12ebe126137ab8961e"
     },
     {
       "file": "0004-ggml-tesla-K-quant-prompt-GEMMs-dequantize-each-weig.patch",
-      "sha256": "69bbd3f56e6363243d49d55c54d141c2d4188cbfcbdac07fbeb587a783e91ef2"
+      "sha256": "17459fa310afb8ea135b98cb1b24c22eeaa80f9ec05b6636a5075bff65923947"
     },
     {
       "file": "0005-ggml-tesla-coalesced-Q4_K-staging-producer-per-type-.patch",
-      "sha256": "391f009b378bc83be03ce5d40a06c4d7e682213a63ab467d84226d457b233f5d"
+      "sha256": "1bedd291d41f0ca99712596a168b1fd671ec1395d86144735b89d2097a177e12"
     },
     {
       "file": "0006-ggml-tesla-coalesced-Q6_K-staging-producer-both-K-qu.patch",
-      "sha256": "7da2418fd8e4ac0323b0b1059adab0e91f3261b4d01fffd6e1f36130c474329f"
+      "sha256": "702a5adbdbe015999e215a1fff3a9f04aae7146f9c4bb15632960f2b6b2c01dc"
     },
     {
       "file": "0007-ggml-tesla-repair-misaligned-MUL_MAT-operands-at-dis.patch",
-      "sha256": "403ab35b9d7f0c0730dbfbc96d29461a8f1664eb2ba622391a4b4a2240d3c9a5"
+      "sha256": "63351939e210f2bd2fb9b379906c7a5aa3099cde54112eec673bb04a8aa05bdd"
     },
     {
       "file": "0008-ggml-tesla-flash-attention-prompt-kernel-for-head-si.patch",
-      "sha256": "9d75bab230e7854481cfdab449255c902b301634287401f84b51dc491935f386"
+      "sha256": "6fa9003241f365339ab0c820b21ccf00cbfd3ed3b311058f680da281f2dc3e9a"
     },
     {
       "file": "0009-ggml-tesla-unfused-flash-attention-prompt-path-for-h.patch",
-      "sha256": "5919a8de497bbd710b90ac5422362e46363bfbbe70505a7d08451d47c54ebd2d"
+      "sha256": "163967c407e697b6c0e44ae1154465ddbc503847f88e2b7fdda444effdd4d9dc"
     },
     {
       "file": "0010-ggml-tesla-unfused-flash-attention-path-only-for-lon.patch",
-      "sha256": "71bf8ccf27a6a7f31aa625fa75cb26cf57b124d8c672bd4c7d29d2735c39ca56"
+      "sha256": "f81ffae86e7a2ed274528051bbd79c449e455d71fdbf185e50997f4ede586cd7"
+    },
+    {
+      "file": "0011-ggml-tesla-faster-Q8_0-decode-kernel-also-at-K-640.patch",
+      "sha256": "67ff1d4731ec217f085c9564ce30324c279f268daeed9364c86624738f45038a"
     }
   ],
-  "tree": "313e8726e57478455577a95e2fd61182e3465be0"
+  "tree": "573c9759643a85aab41f4bc882eff40acac29d55"
 }

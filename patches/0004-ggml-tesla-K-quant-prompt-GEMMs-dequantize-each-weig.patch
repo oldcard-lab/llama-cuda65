@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Thu, 10 Dec 2026 17:47:36 -0600
-Subject: [PATCH 04/10] ggml-tesla: K-quant prompt GEMMs dequantize each weight
+Subject: [PATCH 04/11] ggml-tesla: K-quant prompt GEMMs dequantize each weight
  once per matmul
 
 A staging kernel rewrites the Q4_K/Q6_K weights of the current matmul once

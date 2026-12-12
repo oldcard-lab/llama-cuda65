@@ -42,6 +42,35 @@ llama-server -m model.gguf -ngl 99 -dev TESLA0 -fa on -t 4 -c 2048
 | Qwen3-1.7B Q3_K_S-hq4 | 12 | 3.7 / 2.2 | 2.7 / 1.9 |
 | gemma-3-1b-it Q8_0 | does not fit | | 11.9 / 6.2 |
 
+### Models that fit only partly: keep the output projection on the CPU
+
+The output projection (embedding size x vocabulary) is the largest single tensor, and on the card a Q6_K one is
+stored expanded for speed (about 280 MB for Llama-3.2-1B). Keeping it and the token embeddings on the CPU frees room
+for many more layers, which is worth far more than running the projection on the card. For Q4_K_M / Q4_K_S models
+that do not fit whole, add (llama-server, llama-completion, llama-cli; `llama-bench` separates overrides with `;`):
+
+```sh
+-ot "token_embd.weight=CPU,output.weight=CPU"
+```
+
+For the most layers also set `GGML_TESLA_Q6K_LAYOUT=packed` (the compact Q6_K layout: slightly slower per call, but
+more layers fit). Then raise `-ngl` to the highest value that loads. Measured on p95 (2026-12-11), generation
+tokens per second at 1024 tokens of context (`llama-bench -b 64 -ub 64 -p 0 -n 32 -d 1024`), highest `-ngl` that fits:
+
+| Model | default | output on CPU | output on CPU + packed |
+|---|---|---|---|
+| Llama-3.2-1B Q4_K_M | 2.25 (ngl 5) | 3.29 (12) | **3.75 (14), +67%** |
+| granite-4.0-1b Q4_K_M | 1.41 (10) | 1.67 (22) | **1.74 (24), +23%** |
+| LFM2.5-1.2B Q4_K_M | 3.58 (9) | 4.19 (12) | **4.20 (12), +17%** |
+| TinyLlama-1.1B Q4_K_M | 3.61 (14) | 4.06 (18) | **4.47 (20), +24%** |
+| OLMo-2-1B Q4_K_S | 2.31 (6) | **2.95 (11), +28%** | 2.95 (11) |
+| Qwen3-0.6B Q5_K_M | 4.03 (18) | **4.58 (99), +14%** | 4.29 (99) |
+
+Do **not** use it for the 3-bit `hq4` models: their extra layers are slow Q3_K work and generation gets slower
+(Qwen3-1.7B 2.20 -> 1.59, granite-4.0-h-1b 1.86 -> 1.67 tokens per second at short context). Models that already fit
+whole gain nothing. Checked with `llama-completion -c 2048 -b 64 -ub 64` (2026-12-11): Llama-3.2-1B 2.98 -> 4.52
+tokens per second with the same greedy text as the default and as the CPU; TinyLlama 4.75 -> 5.61.
+
 ## Embeddings
 
 ```sh
@@ -102,4 +131,5 @@ Each new kernel has an off switch that restores the previous path, for bisecting
 `GGML_TESLA_KQ_STAGE_PRODUCER=old` selects the previous staging kernels (and a default of 64).
 `GGML_TESLA_FA_UNFUSED=0` runs head-64 prompt attention (from 256 queries, or 128 with >= 1024 keys) in one kernel again, and `GGML_TESLA_FA_ROWS16=0` makes that
 kernel use 8 query rows per block; `GGML_TESLA_FA_TRACE=1` prints the plan chosen for each unfused attention op.
+`GGML_TESLA_Q8_K640=0` restores the previous Q8_0 decode kernel at K = 640.
 `GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.
