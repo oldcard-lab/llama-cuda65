@@ -78,6 +78,8 @@ is why even a few layers on the card help.
 | In-place ops run where their memory is (backend admission + scheduler rule) | stable-diffusion.cpp and llama-tts run on the card; LLM results unchanged |
 | NORM, GROUP_NORM, TANH, RELU, GELU_QUICK, 2-D IM2COL, f16 x f16 matrix multiply, nearest UPSCALE | SDXS-512 image 155 -> 70 s (diffusion 105 -> 25 s); whisper base.en encode 3.5 -> 2.7 s |
 | Direct 2-D convolution (implicit GEMM, no im2col buffer; `--conv-direct on`) | SDXS-512 image 70 -> 22 s (decoder 38 -> 5 s); 7x the CPU |
+| Speech decoder ops, stride-2 and 1x1 convolutions | Soprano 1.51x -> 1.66x real time; SDXS 22 -> 17 s |
+| Depthwise convolution, pooling, SIGMOID, channel-broadcast ADD/MUL, tiled im2col | YOLOX-Nano 105 ms vs CPU 232 ms (Tiny 305 vs 501), same detections |
 
 ## What did not work (kept for reference)
 

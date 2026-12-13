@@ -151,6 +151,19 @@ SDXS-512 (one step): about 22 s per 512x512 image vs 155 s on the CPU. Pass `--c
 convolutions directly (no im2col buffer), and stable-diffusion.cpp's `auto` only measures that on Vulkan, so it would
 pick the im2col path (66 s). SD-Turbo and larger models do not fit 512 MB.
 
+## Object detection (YOLOX via ggml)
+
+A small ggml YOLOX detector (the whole graph on one backend) builds against this
+ggml (`g++ ... -lggml -lggml-base`). YOLOX-Nano and YOLOX-Tiny (f32 GGUF), 416x416:
+
+```sh
+yolox-ggml -m yolox_nano-f32.gguf -i image.jpg -d gpu -b 1
+```
+
+Nano 105 ms per frame on the card (9.5 fps) vs 232 ms on the CPU; Tiny 305 vs 501 ms; same detections and scores as
+the CPU (raw outputs within 1e-4). Needs CONV_2D_DW, POOL_2D, SIGMOID and the channel-broadcast ADD (p103); with an
+older build the graph fails on an unsupported op and the program prints garbage.
+
 ## Switches
 
 Each new kernel has an off switch that restores the previous path, for bisecting problems:

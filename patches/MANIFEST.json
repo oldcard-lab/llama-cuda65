@@ -5,64 +5,68 @@
   "patches": [
     {
       "file": "0001-ggml-ggml-tesla-backend-for-compute-capability-1.x-N.patch",
-      "sha256": "80af6b0d2e2451be9b0d89914e81a6f8cf31969fec601adb5f55a18602737f39"
+      "sha256": "cee727a1bf7d1f374685fa65554ca391eee2ba21db9593b50ac1a1db39e62e8d"
     },
     {
       "file": "0002-tests-flash-attention-head-size-32-cases-for-test-ba.patch",
-      "sha256": "5f8cefa179a144035baccb492724ccf7803a48b4b8cad70c537038578e3fde10"
+      "sha256": "c0a0f49e759709d164a003c61e60d3e8908fdf878ccc5e34a8518f64a1f7b13b"
     },
     {
       "file": "0003-common-FunctionGemma-tool-call-parser.patch",
-      "sha256": "c82b5d5f4577eb7f0864367bae1dbe725989f580253f41b6cc703560b3d41fd8"
+      "sha256": "e0d9c0b06a50c804ea4a2a9d3bfaac372deb826ebedb041b249b602f5c2475a1"
     },
     {
       "file": "0004-ggml-tesla-K-quant-prompt-GEMMs-dequantize-each-weig.patch",
-      "sha256": "4550404a53a968fcae4952ed24e8f94684a3fc0d3c61bb5c7737647a2e72664a"
+      "sha256": "4a249644953f1b2d2cb5299626e84c870f6c7071fc52ea1e90648578e6082e0b"
     },
     {
       "file": "0005-ggml-tesla-coalesced-Q4_K-staging-producer-per-type-.patch",
-      "sha256": "1f4d9f33a437aef61849e8ce01e13d917d5737f9039a4917a55fe8b6f087c79a"
+      "sha256": "53e54ef9bd842182a0c873459131ec10fcdaf3ac687ef85f7f63244ccee402ae"
     },
     {
       "file": "0006-ggml-tesla-coalesced-Q6_K-staging-producer-both-K-qu.patch",
-      "sha256": "49e35c6be806db14a257d2b5648c557986969f879ef84cc2ec706b86cc56ad99"
+      "sha256": "24141b1923fb579862c87b32e1161b0465a1a4f6518afb8a5b836d4c470a0423"
     },
     {
       "file": "0007-ggml-tesla-repair-misaligned-MUL_MAT-operands-at-dis.patch",
-      "sha256": "8b974046b7a13d00a1e79b10427d1ee3b8df8011dfcfaf36d3c55437dc9471c8"
+      "sha256": "0bc12a30c6a42041dd77d33aba0ddacf1842ca3c0418f2eb429ea6798f267c67"
     },
     {
       "file": "0008-ggml-tesla-flash-attention-prompt-kernel-for-head-si.patch",
-      "sha256": "85f00fcc9a546296c79506fea310746743f8ea5ff4b16bb19c2b9dcf21a2f09e"
+      "sha256": "49f46b4944aa0034bd09a5f36e736a133b942736e537dd0b279d3fded5f1a5fb"
     },
     {
       "file": "0009-ggml-tesla-unfused-flash-attention-prompt-path-for-h.patch",
-      "sha256": "db4b6ff4ee9b959dcaeaa2f9ba9ea22d70c0fbf6323489374989016e88dfc127"
+      "sha256": "edb62269307c07e882d7470357b7bf3c6fca1702cdb01692edb3353b9442daac"
     },
     {
       "file": "0010-ggml-tesla-unfused-flash-attention-path-only-for-lon.patch",
-      "sha256": "5f1a2a3c580896eafc3d9cce9c655f5b17d0a544985a9aeb93b06731e15b4a9e"
+      "sha256": "f1d74c895a2498f837e60b11ebb3e80f3e01c5011177bfc71b745f69b2fb25b7"
     },
     {
       "file": "0011-ggml-tesla-faster-Q8_0-decode-kernel-also-at-K-640.patch",
-      "sha256": "147c525a1a0ee2c19a04738a6d7934aa17a73e866eb902dbba2ddcb4d696778e"
+      "sha256": "aeae872f9580270071f34d045d12355ec784a6387d5d8f9930654a08c22739d2"
     },
     {
       "file": "0012-ggml-tesla-speech-and-image-generation-norms-convolu.patch",
-      "sha256": "19211d6c9a12806be14cff7d2a5fc35cfb59b9eddcb18fc84751e8cc36815a20"
+      "sha256": "093417846e193b4b5b6f04bd9c3e99b97cd0cb9b244f1d8a78350ca9dbfb1826"
     },
     {
       "file": "0013-ggml-tesla-direct-2-D-convolution.patch",
-      "sha256": "6b8284bbf9ea5f6d313d85c2d5e30c57d3ecfdd3c41e1610eff8b245adcb46b7"
+      "sha256": "979f54434222b4fb7698d23b9f3300138dcb295d06057727a7696903ae1f14bb"
     },
     {
       "file": "0014-ggml-tesla-speech-decoder-ops-GELU_ERF-EXP-SIN-COS-C.patch",
-      "sha256": "7fea26d4d0eb6b92c0365facc29d577d72b00537c46742079ac19d459b6ef251"
+      "sha256": "a3d8dfbb678badef35977e9fbb4ccae37b2bb24b76fd7d1bc24732cf3376db86"
     },
     {
       "file": "0015-ggml-tesla-faster-stride-2-and-1x1-convolutions.patch",
-      "sha256": "3b4cd8cc8a4770af6180ba0773eb7f0a1763d69698e92ba8118c233fb884bb99"
+      "sha256": "89ef680668ac3b0c180363f60b92cadd545677d6f6b008237484bd2267c1464f"
+    },
+    {
+      "file": "0016-ggml-tesla-object-detection-ops-depthwise-convolutio.patch",
+      "sha256": "0436ba7962454f43015342645c16eb3b105a24be463c4bf48b0d4581e40bf48d"
     }
   ],
-  "tree": "07f476a1e9291eb511560b1dfa2a9159723dca69"
+  "tree": "b2d056594f4c73413a19e40186681ae03182d661"
 }
