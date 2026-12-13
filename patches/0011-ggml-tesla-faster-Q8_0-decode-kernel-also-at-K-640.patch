@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Fri, 11 Dec 2026 23:31:49 -0600
-Subject: [PATCH 11/13] ggml-tesla: faster Q8_0 decode kernel also at K = 640
+Subject: [PATCH 11/14] ggml-tesla: faster Q8_0 decode kernel also at K = 640
 
 Q8_0 matrix-vector products with 640 inputs per row (the gemma-3 output
 projection) now use the same kernel as K = 512, 896 and 1024. On the

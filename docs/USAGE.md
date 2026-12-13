@@ -130,7 +130,7 @@ llama-tts -m Soprano-1.1-80M-Q8_0.gguf -mm mmproj-Soprano-1.1-80M-F16.gguf -ngl 
     -p "Text to speak." -o out.wav
 ```
 
-6.9 s of audio in 4.5 s on the card (1.5x real time) vs 12.3 s on a Phenom II X4 CPU (0.6x).
+6.9 s of audio in 4.1 s on the card (1.66x real time) vs 12.3 s on a Phenom II X4 CPU (0.6x).
 
 ## Image generation (stable-diffusion.cpp, SDXS-512)
 
@@ -143,6 +143,9 @@ sd-cli -m sdxs-512-tinySDdistilled_Q8_0.gguf -p "a red vintage car on a cobblest
     --cfg-scale 1.0 --steps 1 -W 512 -H 512 --sampling-method euler_a -t 4 --backend TESLA0 \
     --conv-direct on -o out.png
 ```
+
+Add `--backend te=cpu,diffusion=TESLA0,vae=TESLA0`: the small text encoder is faster on the CPU, which brings
+the image to about 19 s.
 
 SDXS-512 (one step): about 22 s per 512x512 image vs 155 s on the CPU. Pass `--conv-direct on`: the card runs
 convolutions directly (no im2col buffer), and stable-diffusion.cpp's `auto` only measures that on Vulkan, so it would
