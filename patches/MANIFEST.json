@@ -73,7 +73,7 @@
     },
     {
       "file": "0018-ggml-tesla-8-bit-K-cache-ctk-q8_0-on-the-card.patch",
-      "sha256": "eacb5897f99506cbc5d5c4cc9f3356ce2bfb48f70f105c5caf3ca0048a5f882a"
+      "sha256": "6d6415330ace5c30b9c685dbad9b5711f29b7a62e87ab9c99f17339bb0fa5c67"
     }
   ],
   "tree": "1e08b11b51fb120c492ebcfa6f69ee2fcaab3e2d"

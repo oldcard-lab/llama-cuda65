@@ -81,7 +81,7 @@ is why even a few layers on the card help.
 | Speech decoder ops, stride-2 and 1x1 convolutions | Soprano 1.51x -> 1.66x real time; SDXS 22 -> 17 s |
 | Depthwise convolution, pooling, SIGMOID, channel-broadcast ADD/MUL, tiled im2col | YOLOX-Nano 105 ms vs CPU 232 ms (Tiny 305 vs 501), same detections |
 | CONV_2D through IM2COL + GEMM where that is faster, route chosen per shape | Face detection SCRFD 640 1.50 s vs CPU 2.37 s, ArcFace 492 vs 1018 ms (direct kernels: 2.78 s / 1.57 s); SDXS unchanged |
-| 8-bit K cache (`-ctk q8_0`): cache write and flash attention read q8_0 K | Qwen3-0.6B Q8_0 fits 1024 tokens of context instead of 512; perplexity unchanged on the card; ~12% slower |
+| 8-bit K cache (`-ctk q8_0`): cache write and flash attention read q8_0 K | Qwen3-0.6B Q8_0 fits 1024 tokens of context instead of 768 (+33%); perplexity unchanged on the card; ~12% slower |
 
 ## What did not work (kept for reference)
 

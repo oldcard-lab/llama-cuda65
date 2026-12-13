@@ -6,9 +6,10 @@ Subject: [PATCH 18/18] ggml-tesla: 8-bit K cache (-ctk q8_0) on the card
 The K cache can now be stored as q8_0 with an f16 V cache: cache writes
 quantize rows exactly as ggml's reference rounding, and flash attention
 (decode and prompt, head sizes 32, 64 and 128) reads q8_0 K. A model that
-fills the 512 MB card gets twice the context (Qwen3-0.6B Q8_0: 1024 tokens
-instead of 512) with perplexity unchanged on the card and about 12% less
-speed. Other quantized cache types are not supported on the card.
+fills the 512 MB card gets about a third more context (Qwen3-0.6B Q8_0:
+1024 tokens instead of 768) with perplexity unchanged on the card and
+about 12% less speed. Other quantized cache types are not supported on
+the card.
 
 Q8_0 weights are kept in the packed layout for the fast kernels when their
 buffer is marked as weights by the first computation, so programs that mark

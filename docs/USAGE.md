@@ -71,8 +71,8 @@ Do **not** use it for the 3-bit `hq4` models: their extra layers are slow Q3_K w
 whole gain nothing. Checked with `llama-completion -c 2048 -b 64 -ub 64` (2026-12-11): Llama-3.2-1B 2.98 -> 4.52
 tokens per second with the same greedy text as the default and as the CPU; TinyLlama 4.75 -> 5.61.
 
-**Longer context: `-ctk q8_0`** (K cache in 8 bits, V stays f16; needs `-fa on`) roughly doubles the context that
-fits for models that fill the card (Qwen3-0.6B Q8_0 at `-b/-ub 64`: 512 -> 1024 tokens) at no measurable accuracy
+**Longer context: `-ctk q8_0`** (K cache in 8 bits, V stays f16; measured with `-fa on`, also runs with `-fa off`)
+fits about a third more context for models that fill the card (Qwen3-0.6B Q8_0 at `-b/-ub 64`: 768 -> 1024 tokens) at no measurable accuracy
 cost on the card (perplexity +0.07% Qwen3, -0.4% LFM2.5) and ~12% less speed. Other quantized cache types (`-ctk q4_0`,
 `-ctv q8_0`) are not supported on the card and stop at load; leave them unset.
 
@@ -174,7 +174,8 @@ yolox-ggml -m yolox_nano-f32.gguf -i image.jpg -d gpu -b 1
 ```
 
 Nano 105 ms per frame on the card (9.5 fps) vs 232 ms on the CPU; Tiny 305 vs 501 ms; same detections and scores as
-the CPU (raw outputs within 1e-4). Needs CONV_2D_DW, POOL_2D, SIGMOID and the channel-broadcast ADD (p103); with an
+the CPU (raw outputs within 1e-4). YOLOX-S (640x640, official 0.1.1rc0 export) runs 1036 ms vs 1751 ms on the CPU with
+the same detections. Needs CONV_2D_DW, POOL_2D, SIGMOID and the channel-broadcast ADD (p103); with an
 older build the graph fails on an unsupported op and the program prints garbage.
 
 ## Face detection and recognition (SCRFD + ArcFace via ggml)
