@@ -1,0 +1,1115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Sat, 12 Dec 2026 22:17:48 -0600
+Subject: [PATCH 12/12] ggml-tesla: speech and image generation (norms,
+ convolutions, in-place ops)
+
+New on the card: NORM, GROUP_NORM, TANH, RELU, GELU_QUICK, 2-D IM2COL, a
+direct f16 x f16 matrix multiply for convolutions, and nearest UPSCALE.
+With them llama-tts (Soprano-1.1-80M) speaks 1.5x faster than real time on
+the GeForce 9600 GT, and stable-diffusion.cpp makes an SDXS-512 image in
+about 70 s instead of 155 s on the CPU.
+
+An in-place op writes into the memory of the tensor it views. The scheduler
+could place such an op on a different backend from that memory (a norm on
+the CPU followed by an in-place multiply by a weight on the card), and the
+kernel then wrote the other device's memory. The scheduler now keeps an
+in-place op with the memory it writes, or moves the producing op when every
+in-place writer can follow it, and the backend refuses operands outside its
+memory with an error instead of faulting. LLM results are unchanged.
+---
+ ggml/src/ggml-backend.cpp                  | 65 +++++++++++++++
+ ggml/src/ggml-tesla/CMakeLists.txt         |  1 +
+ ggml/src/ggml-tesla/ggml-tesla.cpp         | 97 +++++++++++++++++++++-
+ ggml/src/ggml-tesla/tesla-abi-act.h        |  3 +
+ ggml/src/ggml-tesla/tesla-abi-image.h      | 24 ++++++
+ ggml/src/ggml-tesla/tesla-abi-norm.h       |  9 ++
+ ggml/src/ggml-tesla/tesla-f32-to-f16.cuh   | 42 ++++++++++
+ ggml/src/ggml-tesla/tesla-kernel-abi.h     |  2 +-
+ ggml/src/ggml-tesla/tesla-kernels-act.cu   | 59 +++++--------
+ ggml/src/ggml-tesla/tesla-kernels-attn.cu  | 11 ++-
+ ggml/src/ggml-tesla/tesla-kernels-image.cu | 84 +++++++++++++++++++
+ ggml/src/ggml-tesla/tesla-kernels-norm.cu  | 79 ++++++++++++++++++
+ ggml/src/ggml-tesla/tesla-kernels.cu       |  1 +
+ ggml/src/ggml-tesla/tesla-ops-act.cpp      | 15 +++-
+ ggml/src/ggml-tesla/tesla-ops-attn.cpp     | 31 ++++---
+ ggml/src/ggml-tesla/tesla-ops-image.cpp    | 95 +++++++++++++++++++++
+ ggml/src/ggml-tesla/tesla-ops-norm.cpp     | 51 ++++++++++--
+ ggml/src/ggml-tesla/tesla-smallops.h       | 31 +++++--
+ 18 files changed, 628 insertions(+), 72 deletions(-)
+ create mode 100644 ggml/src/ggml-tesla/tesla-abi-image.h
+ create mode 100644 ggml/src/ggml-tesla/tesla-f32-to-f16.cuh
+ create mode 100644 ggml/src/ggml-tesla/tesla-kernels-image.cu
+ create mode 100644 ggml/src/ggml-tesla/tesla-ops-image.cpp
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index b70d0d8..753059c 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1711,6 +1711,71 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
+         GGML_ASSERT(*cur_backend_id != -1);
+     }
+ 
++    // pass 4b: an in-place op (a computed node whose result is a view) writes into its view source's memory, so it
++    // must run on the backend that holds that source. Pass 1 puts an op with a weight on the weight's backend, which
++    // can differ from the source's when the producer is unsupported there (stable-diffusion.cpp: layer/group norm on
++    // the CPU, then ggml_mul_inplace by a weight on the GPU; quick-GELU in place on the CPU after a GPU matmul); the
++    // kernel then writes another device's pointer. Move such an op to the source's backend when it supports it;
++    // otherwise (tiny autoencoder: TANH in place after a GPU op) move the source's producer to the op's backend, if
++    // the source is a computed, not yet allocated node that backend supports AND every in-place writer of that source
++    // supports (review r110: moving it must not strand an earlier writer). Nothing moves when the op's backend can
++    // already use the source backend's buffer type (BLAS and CPU share host memory). Two rounds, so that every
++    // in-place op on a moved source follows it; then every view of a moved source follows it as well, so pass 5 sees
++    // the views where their memory is.
++    {
++        auto inplace_writer = [](const struct ggml_tensor * t) {
++            return t->view_src != NULL && !ggml_is_view_op(t->op) && t->op != GGML_OP_NONE;
++        };
++        std::vector<const struct ggml_tensor *> moved_roots;
++        for (int round = 0; round < 2; round++) {
++            for (int i = 0; i < graph->n_nodes; i++) {
++                struct ggml_tensor * node = graph->nodes[i];
++                if (!inplace_writer(node)) {
++                    continue;
++                }
++                struct ggml_tensor * root = node->view_src;
++                int * cur_backend_id = &tensor_backend_id(node);
++                int * src_backend_id = &tensor_backend_id(root);
++                if (*src_backend_id == -1 || *cur_backend_id == -1 || *cur_backend_id == *src_backend_id ||
++                    ggml_backend_supports_buft(sched->backends[*cur_backend_id], sched->bufts[*src_backend_id])) {
++                    continue;
++                }
++                if (ggml_backend_supports_op(sched->backends[*src_backend_id], node)) {
++                    *cur_backend_id = *src_backend_id;
++                    SET_CAUSE(node, "4b.inplace");
++                    continue;
++                }
++                if (round != 0 || root->op == GGML_OP_NONE || ggml_is_view_op(root->op) || root->buffer != NULL ||
++                    !ggml_backend_supports_op(sched->backends[*cur_backend_id], root)) {
++                    continue;
++                }
++                bool all_writers = true;
++                for (int j = 0; j < graph->n_nodes && all_writers; j++) {
++                    struct ggml_tensor * w = graph->nodes[j];
++                    if (w->view_src == root && inplace_writer(w)) {
++                        all_writers = ggml_backend_supports_op(sched->backends[*cur_backend_id], w);
++                    }
++                }
++                if (all_writers) {
++                    *src_backend_id = *cur_backend_id;
++                    SET_CAUSE(root, "4b.root");
++                    moved_roots.push_back(root);
++                }
++            }
++        }
++        if (!moved_roots.empty()) {
++            for (int i = 0; i < graph->n_nodes; i++) {
++                struct ggml_tensor * node = graph->nodes[i];
++                if (ggml_is_view_op(node->op) && node->view_src != NULL &&
++                    tensor_backend_id(node) != tensor_backend_id(node->view_src) &&
++                    std::find(moved_roots.begin(), moved_roots.end(), node->view_src) != moved_roots.end()) {
++                    tensor_backend_id(node) = tensor_backend_id(node->view_src);
++                    SET_CAUSE(node, "4b.view");
++                }
++            }
++        }
++    }
++
+     // pass 5: split graph, find tensors that need to be copied
+     {
+         int i_split = 0;
+diff --git a/ggml/src/ggml-tesla/CMakeLists.txt b/ggml/src/ggml-tesla/CMakeLists.txt
+index d794889..39fdc61 100644
+--- a/ggml/src/ggml-tesla/CMakeLists.txt
++++ b/ggml/src/ggml-tesla/CMakeLists.txt
+@@ -23,6 +23,7 @@ ggml_add_backend_library(ggml-tesla
+     tesla-ops-ssmconv.cpp
+     tesla-ops-setrows.cpp
+     tesla-ops-attn.cpp
++    tesla-ops-image.cpp
+     tesla-ops-fattn.cpp
+     tesla-ops-act.cpp
+     tesla-ops-softmax.cpp
+diff --git a/ggml/src/ggml-tesla/ggml-tesla.cpp b/ggml/src/ggml-tesla/ggml-tesla.cpp
+index cdf104f..d28486b 100644
+--- a/ggml/src/ggml-tesla/ggml-tesla.cpp
++++ b/ggml/src/ggml-tesla/ggml-tesla.cpp
+@@ -21,6 +21,8 @@ bool tesla_attn_supported(const ggml_tensor * op);
+ bool tesla_attn_compute(const ggml_tensor * op);
+ bool tesla_float_gemm_supported(const ggml_tensor * op);
+ bool tesla_float_gemm_compute(const ggml_tensor * op);
++bool tesla_im2col(const ggml_tensor * op, bool launch);
++bool tesla_upscale(const ggml_tensor * op, bool launch);
+ bool tesla_fattn_supported(const ggml_tensor * op);
+ struct tesla_backend_context;
+ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op);
+@@ -729,6 +731,27 @@ static bool tesla_is_device_tensor(const struct ggml_tensor * tensor) {
+     return tensor && tesla_owner(tensor)->buffer && tesla_owner(tensor)->buffer->buft == &g_buffer_type;
+ }
+ 
++// SD graphs keep weights, residuals and neighboring activations live. Limit
++// any one materialized convolution stage to half the allocatable device, and
++// check the current free bytes for operands still needing TESLA storage.
++static bool tesla_conv_fits(const ggml_tensor *op) {
++    size_t remaining = tesla_buffer_max_size(&g_buffer_type) / 2;
++    size_t pending = 0;
++    const ggml_tensor *tensors[] = { op, op->src[0], op->src[1] };
++    for (const ggml_tensor *t : tensors) {
++        const size_t bytes = ggml_nbytes(t);
++        if (bytes > remaining) return false;
++        const size_t rounded = (bytes + 255) & ~size_t(255);
++        if (rounded > remaining) return false;
++        remaining -= rounded;
++        if (!tesla_is_device_tensor(t)) pending += rounded;
++    }
++    if (!pending) return true;
++    size_t free_bytes, total;
++    return tesla::mem_info(free_bytes, total) && free_bytes >= TESLA_RESERVE_BYTES &&
++           pending <= free_bytes - TESLA_RESERVE_BYTES;
++}
++
+ static bool tesla_shape_supported(const struct ggml_tensor * op) {
+     const struct ggml_tensor * a = op->src[0];
+     const struct ggml_tensor * b = op->src[1];
+@@ -1556,6 +1579,21 @@ static bool tesla_staged_mm(tesla_backend_context &ctx, ggml_tensor *op) {
+     return ok;
+ }
+ 
++// Every tensor a kernel dereferences must be in TESLA memory. IM2COL reads only the shape of src[0] (the kernel).
++static bool tesla_operands_on_device(const ggml_tensor *node) {
++    const ggml_tensor *off = tesla_is_device_tensor(node) ? nullptr : node;
++    for (int s = 0; off == nullptr && s < GGML_MAX_SRC; ++s) {
++        const ggml_tensor *t = node->src[s];
++        if (node->op == GGML_OP_IM2COL && s == 0) continue;
++        if (t != nullptr && t->data != nullptr && !tesla_is_device_tensor(t)) off = t;
++    }
++    if (off == nullptr) return true;
++    GGML_LOG_ERROR("ggml-tesla: %s '%s': operand '%s' is not in TESLA memory (buffer %s)\n", ggml_op_desc(node),
++                   node->name, off->name,
++                   tesla_owner(off)->buffer ? ggml_backend_buffer_name(tesla_owner(off)->buffer) : "none");
++    return false;
++}
++
+ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct ggml_cgraph * graph, graph_timing * timing) {
+     bool failed = g_tesla_io_failed;
+     const bool profiling = g_profile.on;
+@@ -1571,6 +1609,11 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+         }
+         if (!tesla_operand_layouts_ok(node, true)) { failed = true; break; }
+         if (ggml_nelements(node) == 0) continue;  // no-op (see tesla_device_supports_op)
++        if (node->op != GGML_OP_NONE && node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW &&
++            node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
++            // Every operand a kernel touches must be in this backend's memory; a host pointer faults the context.
++            if (!tesla_operands_on_device(node)) { failed = true; break; }
++        }
+         if (node->op != GGML_OP_NONE && node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW &&
+             node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) tesla_graph_write(node);
+         switch (node->op) {
+@@ -1584,7 +1627,8 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+                 if ((!profiling || g_profile_fuse) && g_fuse_norm_mul && graph->use_counts &&
+                     ggml_can_fuse(graph, i, {GGML_OP_RMS_NORM, GGML_OP_MUL})) {
+                     const ggml_tensor * mul = graph->nodes[i + 1];
+-                    if (tesla_operand_layouts_ok(mul) && tesla_norm_mul_supported(node, mul)) {
++                    if (tesla_operand_layouts_ok(mul) && tesla_norm_mul_supported(node, mul) &&
++                        tesla_operands_on_device(mul)) {  // the fused MUL skips its own loop pass (review r110)
+                         tesla_graph_write(mul);
+                         if (!tesla_norm_mul_compute(node, mul)) {
+                             tesla_log_failure("ggml-tesla: fused RMS_NORM/MUL failed", tesla::last_error());
+@@ -1595,10 +1639,12 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+                     }
+                 }
+                 // fall through
++            case GGML_OP_NORM:
++            case GGML_OP_GROUP_NORM:
+             case GGML_OP_ADD:
+             case GGML_OP_MUL:
+                 if (!tesla_norm_compute(node)) {
+-                    tesla_log_failure("ggml-tesla: rms_norm failed", tesla::last_error());
++                    tesla_log_failure(ggml_op_desc(node), tesla::last_error());
+                     failed = true;
+                 }
+                 break;
+@@ -1630,7 +1676,7 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+             case GGML_OP_UNARY:
+             case GGML_OP_SCALE:
+                 if (!tesla_act_compute(node)) {
+-                    tesla_log_failure("ggml-tesla: glu failed", tesla::last_error());
++                    tesla_log_failure(ggml_op_desc(node), tesla::last_error());
+                     failed = true;
+                 }
+                 break;
+@@ -1656,6 +1702,18 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+                     failed = true;
+                 }
+                 break;
++            case GGML_OP_IM2COL:
++                if (!tesla_im2col(node, true)) {
++                    tesla_log_failure("ggml-tesla: IM2COL failed", tesla::last_error());
++                    failed = true;
++                }
++                break;
++            case GGML_OP_UPSCALE:
++                if (!tesla_upscale(node, true)) {
++                    tesla_log_failure("ggml-tesla: UPSCALE failed", tesla::last_error());
++                    failed = true;
++                }
++                break;
+             case GGML_OP_CONCAT:
+                 if (!tesla_concat_compute(node)) {
+                     tesla_log_failure("ggml-tesla: concat failed", tesla::last_error());
+@@ -1820,8 +1878,26 @@ static ggml_backend_buffer_type_t tesla_device_get_buffer_type(ggml_backend_dev_
+     return &g_buffer_type;
+ }
+ 
++static bool tesla_supports_op_impl(const struct ggml_tensor * op);
++
+ static bool tesla_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+     GGML_UNUSED(dev);
++    if (!tesla_supports_op_impl(op)) return false;
++    // An in-place op writes through a view into its root tensor. The scheduler places an op that has a weight on
++    // the weight's backend even when the root is produced on another backend (sd.cpp: layer/group norm on the CPU,
++    // then ggml_mul_inplace by a weight held here), and the kernel would then write into host memory (CUDA 719).
++    // Keep such an op with its producer: decline it when the root is a node this backend does not run, or a tensor
++    // already allocated outside this backend.
++    const struct ggml_tensor * root = op->view_src;
++    if (root != nullptr && op->op != GGML_OP_NONE && op->op != GGML_OP_RESHAPE && op->op != GGML_OP_VIEW &&
++        op->op != GGML_OP_PERMUTE && op->op != GGML_OP_TRANSPOSE) {
++        if (root->buffer != nullptr && !tesla_is_device_tensor(root)) return false;
++        if (root->op != GGML_OP_NONE && !tesla_supports_op_impl(root)) return false;
++    }
++    return true;
++}
++
++static bool tesla_supports_op_impl(const struct ggml_tensor * op) {
+     if (!tesla_operand_layouts_ok(op)) return false;
+     if (op->op == GGML_OP_FLASH_ATTN_EXT) return tesla_fattn_supported(op);
+     // Zero-element nodes (llama.cpp's recurrent-state graph builds zero-sized views: state_zero when no state is
+@@ -1835,6 +1911,8 @@ static bool tesla_device_supports_op(ggml_backend_dev_t dev, const struct ggml_t
+         case GGML_OP_TRANSPOSE:
+             return true;
+         case GGML_OP_RMS_NORM:
++        case GGML_OP_NORM:
++        case GGML_OP_GROUP_NORM:
+         case GGML_OP_ADD:
+         case GGML_OP_MUL:
+             return tesla_norm_supported(op);
+@@ -1858,9 +1936,22 @@ static bool tesla_device_supports_op(ggml_backend_dev_t dev, const struct ggml_t
+             return tesla_setrows_supported(op);
+         case GGML_OP_SSM_CONV:
+             return tesla_ssmconv_supported(op);
++        case GGML_OP_IM2COL:
++            return tesla_im2col(op, false) && tesla_conv_fits(op);
++        case GGML_OP_UPSCALE:
++            return tesla_upscale(op, false);
+         case GGML_OP_CONCAT:
+             return tesla_concat_supported(op);
+         case GGML_OP_MUL_MAT:
++            if (op->src[1] && op->src[1]->type == GGML_TYPE_F16) {
++                // A CPU im2col result may be copied by the scheduler. The
++                // budget includes its whole span even in that case.
++                return tesla_float_gemm_supported(op) && tesla_conv_fits(op);
++            }
++            // Other convolution weight types can use an existing GEMM. Apply
++            // the same cap when src0 is the reshape of materialized columns.
++            if (op->src[0] && op->src[1] && tesla_owner(op->src[0])->op == GGML_OP_IM2COL &&
++                !tesla_conv_fits(op)) return false;
+             if (tesla_float_gemm_supported(op)) {
+                 const ggml_tensor *owner = tesla_owner(op->src[0]);
+                 if (!owner->buffer || tesla_is_device_tensor(op->src[0])) return true;
+diff --git a/ggml/src/ggml-tesla/tesla-abi-act.h b/ggml/src/ggml-tesla/tesla-abi-act.h
+index 4db3349..9d130e7 100644
+--- a/ggml/src/ggml-tesla/tesla-abi-act.h
++++ b/ggml/src/ggml-tesla/tesla-abi-act.h
+@@ -12,6 +12,9 @@
+ #define TESLA_ACT_GLU_SWIGLU 2
+ #define TESLA_ACT_UNARY_SILU 1
+ #define TESLA_ACT_UNARY_GELU 2
++#define TESLA_ACT_UNARY_GELU_QUICK 3
++#define TESLA_ACT_UNARY_TANH 4
++#define TESLA_ACT_UNARY_RELU 5
+ 
+ typedef struct {
+     uint64_t src0;
+diff --git a/ggml/src/ggml-tesla/tesla-abi-image.h b/ggml/src/ggml-tesla/tesla-abi-image.h
+new file mode 100644
+index 0000000..1e1fb13
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-abi-image.h
+@@ -0,0 +1,24 @@
++#ifndef TESLA_ABI_IMAGE_H
++#define TESLA_ABI_IMAGE_H
++
++#include <stdint.h>
++
++#define TESLA_IMAGE_THREADS 128u
++
++typedef struct {
++    uint64_t src, dst;
++    uint32_t iw, ih, ow, oh, kw, kh, patch, positions;
++    uint32_t channel_pitch, batch_pitch;  /* f32 elements */
++    int32_t sx, sy, px, py, dx, dy;
++} tesla_im2col_params;
++
++typedef struct {
++    uint64_t src, dst;
++    uint32_t extent[4], pitch[4], factor[4], scale_bits[4];
++    uint32_t rows, reserved;
++} tesla_upscale_params;
++
++typedef char tesla_check_im2col_size[sizeof(tesla_im2col_params) == 80 ? 1 : -1];
++typedef char tesla_check_upscale_size[sizeof(tesla_upscale_params) == 88 ? 1 : -1];
++
++#endif
+diff --git a/ggml/src/ggml-tesla/tesla-abi-norm.h b/ggml/src/ggml-tesla/tesla-abi-norm.h
+index 804833c..d142823 100644
+--- a/ggml/src/ggml-tesla/tesla-abi-norm.h
++++ b/ggml/src/ggml-tesla/tesla-abi-norm.h
+@@ -22,6 +22,15 @@ typedef struct {
+ 
+ typedef char tesla_check_norm_params_size[(sizeof(tesla_norm_params) == 136) ? 1 : -1];
+ 
++typedef struct {
++    uint64_t src, dst;
++    uint32_t batch_elems, group_elems, groups_per_batch, batches;
++    float eps;
++    uint32_t reserved;
++} tesla_group_norm_params;
++
++typedef char tesla_check_group_norm_size[(sizeof(tesla_group_norm_params) == 40) ? 1 : -1];
++
+ typedef struct {
+     uint64_t src0, weight, dst;
+     int64_t nb01, nb02, nb03;
+diff --git a/ggml/src/ggml-tesla/tesla-f32-to-f16.cuh b/ggml/src/ggml-tesla/tesla-f32-to-f16.cuh
+new file mode 100644
+index 0000000..257b58a
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-f32-to-f16.cuh
+@@ -0,0 +1,42 @@
++#ifndef TESLA_F32_TO_F16_CUH
++#define TESLA_F32_TO_F16_CUH
++
++__device__ __forceinline__ unsigned short tesla_act_f32_to_f16(float value) {
++    union { float f; unsigned int u; } v;
++    v.f = value;
++    const unsigned int sign = (v.u >> 16) & 0x8000u;
++    const unsigned int exp = (v.u >> 23) & 0xffu;
++    unsigned int mant = v.u & 0x7fffffu;
++    if (exp == 0xffu) {
++        if (mant == 0) return (unsigned short)(sign | 0x7c00u);
++        mant >>= 13;
++        if (mant == 0) mant = 1;
++        return (unsigned short)(sign | 0x7c00u | mant);
++    }
++    int he = (int)exp - 127 + 15;
++    if (he >= 31) return (unsigned short)(sign | 0x7c00u);
++    if (he <= 0) {
++        if (he < -10) return (unsigned short)sign;
++        mant |= 0x800000u;
++        const unsigned int shift = (unsigned int)(14 - he);
++        unsigned int out = mant >> shift;
++        const unsigned int mask = (1u << shift) - 1u;
++        const unsigned int rem = mant & mask;
++        const unsigned int halfway = 1u << (shift - 1u);
++        if (rem > halfway || (rem == halfway && (out & 1u))) ++out;
++        return (unsigned short)(sign | out);
++    }
++    unsigned int out_mant = mant >> 13;
++    const unsigned int rem = mant & 0x1fffu;
++    if (rem > 0x1000u || (rem == 0x1000u && (out_mant & 1u))) {
++        ++out_mant;
++        if (out_mant == 0x400u) {
++            out_mant = 0;
++            ++he;
++            if (he >= 31) return (unsigned short)(sign | 0x7c00u);
++        }
++    }
++    return (unsigned short)(sign | ((unsigned int)he << 10) | out_mant);
++}
++
++#endif
+diff --git a/ggml/src/ggml-tesla/tesla-kernel-abi.h b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+index c9cf93a..9ceee06 100644
+--- a/ggml/src/ggml-tesla/tesla-kernel-abi.h
++++ b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdint.h>
+ 
+-#define TESLA_ABI_VERSION 27u  /* FA conversion emits unscaled K; scale is part of Q packing. */
++#define TESLA_ABI_VERSION 28u  /* Centered norms, TANH/RELU, 2-D IM2COL, nearest UPSCALE, direct f16 x f16 GEMM. */
+ 
+ typedef struct {
+     uint64_t dense, view;
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-act.cu b/ggml/src/ggml-tesla/tesla-kernels-act.cu
+index dcdc89b..0af6b17 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-act.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-act.cu
+@@ -1,46 +1,9 @@
+ #include "tesla-kernels-common.cuh"
+ #include "tesla-abi-act.h"
++#include "tesla-f32-to-f16.cuh"
+ 
+ #include <math.h>
+ 
+-__device__ __forceinline__ unsigned short tesla_act_f32_to_f16(float value) {
+-    union { float f; unsigned int u; } v;
+-    v.f = value;
+-    const unsigned int sign = (v.u >> 16) & 0x8000u;
+-    const unsigned int exp = (v.u >> 23) & 0xffu;
+-    unsigned int mant = v.u & 0x7fffffu;
+-    if (exp == 0xffu) {
+-        if (mant == 0) return (unsigned short)(sign | 0x7c00u);
+-        mant >>= 13;
+-        if (mant == 0) mant = 1;
+-        return (unsigned short)(sign | 0x7c00u | mant);
+-    }
+-    int he = (int)exp - 127 + 15;
+-    if (he >= 31) return (unsigned short)(sign | 0x7c00u);
+-    if (he <= 0) {
+-        if (he < -10) return (unsigned short)sign;
+-        mant |= 0x800000u;
+-        const unsigned int shift = (unsigned int)(14 - he);
+-        unsigned int out = mant >> shift;
+-        const unsigned int mask = (1u << shift) - 1u;
+-        const unsigned int rem = mant & mask;
+-        const unsigned int halfway = 1u << (shift - 1u);
+-        if (rem > halfway || (rem == halfway && (out & 1u))) ++out;
+-        return (unsigned short)(sign | out);
+-    }
+-    unsigned int out_mant = mant >> 13;
+-    const unsigned int rem = mant & 0x1fffu;
+-    if (rem > 0x1000u || (rem == 0x1000u && (out_mant & 1u))) {
+-        ++out_mant;
+-        if (out_mant == 0x400u) {
+-            out_mant = 0;
+-            ++he;
+-            if (he >= 31) return (unsigned short)(sign | 0x7c00u);
+-        }
+-    }
+-    return (unsigned short)(sign | ((unsigned int)he << 10) | out_mant);
+-}
+-
+ __device__ __forceinline__ float tesla_act_gelu(float x) {
+     const float x3 = x * x * x;
+     const float inner = 0.7978845608028654f * (x + 0.044715f * x3);
+@@ -70,7 +33,13 @@ __device__ __forceinline__ void tesla_act_element(tesla_act_params p, unsigned l
+     const float x = *(const float *)a;
+     float y = x;
+     if (p.kind == TESLA_ACT_KIND_UNARY) {
+-        y = p.subop == TESLA_ACT_UNARY_SILU ? x / (1.0f + expf(-x)) : tesla_act_gelu(x);
++        switch (p.subop) {
++            case TESLA_ACT_UNARY_TANH: y = tanhf(x); break;
++            case TESLA_ACT_UNARY_RELU: y = x > 0.0f ? x : 0.0f; break;
++            case TESLA_ACT_UNARY_SILU: y = x / (1.0f + expf(-x)); break;
++            case TESLA_ACT_UNARY_GELU_QUICK: y = x / (1.0f + expf(-1.702f * x)); break;
++            default: y = tesla_act_gelu(x); break;
++        }
+         *(float *)d = y;
+     } else if (p.kind == TESLA_ACT_KIND_SCALE) {
+         *(float *)d = x * p.scale + p.bias;
+@@ -127,6 +96,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) tesla_silu_f32_contig(tesla
+     ((float *)p.dst)[i] = x / (1.0f + expf(-x));
+ }
+ 
++extern "C" __global__ void __launch_bounds__(128) tesla_tanh_f32_contig(tesla_smallops_params p) {
++    const unsigned i = tesla_smallops_index();
++    if (i < p.count) ((float *)p.dst)[i] = tanhf(((const float *)p.src0)[i]);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tesla_relu_f32_contig(tesla_smallops_params p) {
++    const unsigned i = tesla_smallops_index();
++    if (i >= p.count) return;
++    const float x = ((const float *)p.src0)[i];
++    ((float *)p.dst)[i] = x > 0.0f ? x : 0.0f;
++}
++
+ extern "C" __global__ void __launch_bounds__(128, 4) tesla_swiglu_f32_contig(tesla_smallops_params p) {
+     const unsigned int i = tesla_smallops_index();
+     if (i >= p.count) return;
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-attn.cu b/ggml/src/ggml-tesla/tesla-kernels-attn.cu
+index 07d92ec..7c22940 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-attn.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-attn.cu
+@@ -38,7 +38,7 @@ static __device__ __forceinline__ float tesla_float_value(unsigned short x) { re
+ 
+ /* Each half-warp owns 16 adjacent rows in each of two row bands and four
+  * columns. Keep the eight accumulators scalar for nvopencc. */
+-template <class Weight>
++template <class Weight, class Right>
+ static __device__ __forceinline__ void tesla_float_mm(const tesla_attn_params *p) {
+     enum { Rows = TESLA_FLOAT_MM_ROWS, Cols = TESLA_FLOAT_MM_COLS, Panel = 16 };
+     __shared__ float a[Rows][Panel + 1], b[Cols][Panel];
+@@ -81,7 +81,7 @@ static __device__ __forceinline__ void tesla_float_mm(const tesla_attn_params *p
+         }
+         for (unsigned c = group; c < Cols; c += 4) {
+             b[c][lane] = col+c < n && kb+lane < ktot
+-                ? ((const float *)(x + c*(unsigned)p->nb11))[kb+lane] : 0.0f;
++                ? tesla_float_value(((const Right *)(x + c*(unsigned)p->nb11))[kb+lane]) : 0.0f;
+         }
+         __syncthreads();
+         #pragma unroll 4
+@@ -117,10 +117,13 @@ static __device__ __forceinline__ void tesla_float_mm(const tesla_attn_params *p
+ }
+ 
+ extern "C" __global__ __launch_bounds__(TESLA_FLOAT_MM_THREADS, 2) void tesla_mul_mat_f32(tesla_attn_params p) {
+-    tesla_float_mm<float>(&p);
++    tesla_float_mm<float, float>(&p);
+ }
+ extern "C" __global__ __launch_bounds__(TESLA_FLOAT_MM_THREADS, 2) void tesla_mul_mat_f16(tesla_attn_params p) {
+-    tesla_float_mm<unsigned short>(&p);
++    tesla_float_mm<unsigned short, float>(&p);
++}
++extern "C" __global__ __launch_bounds__(TESLA_FLOAT_MM_THREADS, 2) void tesla_mul_mat_f16_f16(tesla_attn_params p) {
++    tesla_float_mm<unsigned short, unsigned short>(&p);
+ }
+ 
+ /* KQ: one output row (KV position) per block, one token/head per grid-y.
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-image.cu b/ggml/src/ggml-tesla/tesla-kernels-image.cu
+new file mode 100644
+index 0000000..b0b5e20
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-kernels-image.cu
+@@ -0,0 +1,84 @@
++#include "tesla-kernels-common.cuh"
++#include "tesla-abi-image.h"
++#include "tesla-f32-to-f16.cuh"
++
++static __device__ __forceinline__ void tesla_image_store(float *p, float v) { *p = v; }
++static __device__ __forceinline__ void tesla_image_store(unsigned short *p, float v) { *p = tesla_act_f32_to_f16(v); }
++
++template<class Output>
++static __device__ __forceinline__ void tesla_im2col(const tesla_im2col_params *p) {
++    const float *src = (const float *)p->src;
++    Output *dst = (Output *)p->dst;
++    for (unsigned pos = blockIdx.y; pos < p->positions; pos += gridDim.y) {
++        const unsigned plane_row = pos / p->ow;
++        const int x0 = (int)(pos % p->ow) * p->sx - p->px;
++        const int y0 = (int)(plane_row % p->oh) * p->sy - p->py;
++        const unsigned batch = (plane_row / p->oh) * p->batch_pitch;
++        for (unsigned k = blockIdx.x * TESLA_IMAGE_THREADS + threadIdx.x;
++             k < p->patch; k += gridDim.x * TESLA_IMAGE_THREADS) {
++            const unsigned channel_row = k / p->kw;
++            const int x = x0 + (int)(k % p->kw) * p->dx;
++            const int y = y0 + (int)(channel_row % p->kh) * p->dy;
++            float value = 0.0f;
++            if ((unsigned)x < p->iw && (unsigned)y < p->ih) {
++                value = src[batch + (channel_row / p->kh) * p->channel_pitch + (unsigned)y * p->iw + (unsigned)x];
++            }
++            tesla_image_store(dst + pos * p->patch + k, value);
++        }
++    }
++}
++
++extern "C" __global__ __launch_bounds__(TESLA_IMAGE_THREADS) void tesla_im2col_f16(tesla_im2col_params p) {
++    tesla_im2col<unsigned short>(&p);
++}
++extern "C" __global__ __launch_bounds__(TESLA_IMAGE_THREADS) void tesla_im2col_f32(tesla_im2col_params p) {
++    tesla_im2col<float>(&p);
++}
++
++// Truncate the CPU's *rounded float* quotient. An approximate sm_11 divide
++// (or the exact rational shape ratio) can land on the other side of a pixel.
++// The decoder takes only the integer-factor path.
++static __device__ __forceinline__ unsigned tesla_nearest_coord(unsigned i, unsigned factor, unsigned scale_bits) {
++    if (factor) return i / factor;
++    if (!i) return 0;
++    const int top = 31 - __clz(i);
++    unsigned dividend = i << (23 - top);
++    const unsigned divisor = 0x800000u | (scale_bits & 0x7fffffu);
++    int exponent = top + 127 - (int)(scale_bits >> 23);
++    if (dividend < divisor) { dividend <<= 1; --exponent; }
++    if (exponent < 0) return 0;
++    // Extract the whole-number bits of the normalized quotient by long
++    // division. All intermediates fit 25 bits and rem stays below divisor.
++    unsigned whole = 1, rem = dividend - divisor;
++    for (int bit = 0; bit < exponent; ++bit) {
++        rem <<= 1;
++        whole <<= 1;
++        if (rem >= divisor) { rem -= divisor; ++whole; }
++    }
++    // Half an ULP below the next integer rounds up. Under the host axis
++    // bound that integer has an even float significand, including at powers of two.
++    return whole + (divisor - rem <= (divisor >> (24 - exponent)));
++}
++
++// Copy the f32 representation, including signed zero. Source pitches can describe a transpose.
++extern "C" __global__ __launch_bounds__(TESLA_IMAGE_THREADS) void tesla_upscale_nearest(tesla_upscale_params p) {
++    const unsigned *src = (const unsigned *)p.src;
++    unsigned *dst = (unsigned *)p.dst;
++    // Scalar copies with constant indices: indexing the parameter arrays in a loop put the whole 88-byte parameter
++    // block in local memory under CUDA 6.5 (ptxas: 88 bytes lmem).
++    const unsigned e1 = p.extent[1], e2 = p.extent[2];
++    const unsigned f1 = p.factor[1], f2 = p.factor[2], f3 = p.factor[3];
++    const unsigned b1 = p.scale_bits[1], b2 = p.scale_bits[2], b3 = p.scale_bits[3];
++    const unsigned q1 = p.pitch[1], q2 = p.pitch[2], q3 = p.pitch[3];
++    for (unsigned row = blockIdx.y; row < p.rows; row += gridDim.y) {
++        const unsigned c1 = row % e1, r1 = row / e1;
++        const unsigned c2 = r1 % e2, c3 = r1 / e2;
++        const unsigned base = tesla_nearest_coord(c1, f1, b1) * q1 + tesla_nearest_coord(c2, f2, b2) * q2 +
++                              tesla_nearest_coord(c3, f3, b3) * q3;
++        for (unsigned x = blockIdx.x * TESLA_IMAGE_THREADS + threadIdx.x;
++             x < p.extent[0]; x += gridDim.x * TESLA_IMAGE_THREADS) {
++            const unsigned sx = tesla_nearest_coord(x, p.factor[0], p.scale_bits[0]);
++            dst[row * p.extent[0] + x] = src[base + sx * p.pitch[0]];
++        }
++    }
++}
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-norm.cu b/ggml/src/ggml-tesla/tesla-kernels-norm.cu
+index bbd124d..95ae3a6 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-norm.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-norm.cu
+@@ -3,6 +3,85 @@
+ 
+ #include <math.h>
+ 
++static __device__ __forceinline__ float tesla_norm_block_sum(float *partial, float sum) {
++    const unsigned tid = threadIdx.x;
++    partial[tid] = sum;
++    __syncthreads();
++    for (int step = 64; step > 0; step >>= 1) {
++        if (tid < (unsigned)step) partial[tid] += partial[tid + step];
++        __syncthreads();
++    }
++    return partial[0];
++}
++
++// Carry the rounding error separately. Explicit round-to-nearest operations
++// keep the compensation intact under nvcc's floating-point optimizations.
++static __device__ __forceinline__ void tesla_sum_with_error(float value, float &sum, float &error) {
++    const float next = __fadd_rn(sum, value);
++    const float rounded_value = __fadd_rn(next, -sum);
++    error += __fadd_rn(sum, -__fadd_rn(next, -rounded_value)) + __fadd_rn(value, -rounded_value);
++    sum = next;
++}
++
++template<bool Group>
++static __device__ __forceinline__ void tesla_centered_norm(
++        const float *x, float *y, unsigned width, float eps, float *partial, float *errors) {
++    const unsigned tid = threadIdx.x;
++    // The CPU rounds the row sum to float before dividing for NORM. For
++    // GROUP_NORM it rounds the mean instead: center the sum to retain low bits.
++    const float origin = Group ? x[0] : 0.0f;
++    float sum = 0.0f;
++    float error = 0.0f;
++    for (unsigned k = tid; k < width; k += 128) tesla_sum_with_error(x[k] - origin, sum, error);
++    partial[tid] = sum;
++    errors[tid] = error;
++    __syncthreads();
++    for (int step = 64; step > 0; step >>= 1) {
++        if (tid < (unsigned)step) {
++            error += errors[tid + step];
++            tesla_sum_with_error(partial[tid + step], sum, error);
++            partial[tid] = sum;
++            errors[tid] = error;
++        }
++        __syncthreads();
++    }
++    const float mean = origin + (partial[0] + errors[0]) / (float)width;
++    __syncthreads(); // all warps must read partial[0] before the second reduction reuses it
++    float squares = 0.0f;
++    for (unsigned k = tid; k < width; k += 128) {
++        const float v = x[k] - mean;
++        squares += v * v;
++    }
++    const float variance = tesla_norm_block_sum(partial, squares) / (float)width;
++    const float scale = 1.0f / sqrtf(variance + eps);
++    for (unsigned k = tid; k < width; k += 128) y[k] = (x[k] - mean) * scale;
++}
++
++extern "C" __global__ void __launch_bounds__(128) tesla_norm_f32(tesla_norm_params p) {
++    __shared__ float partial[128], errors[128];
++    const unsigned row = (unsigned)blockIdx.y * gridDim.x + blockIdx.x;
++    const unsigned i1 = row % (unsigned)p.ne1;
++    const unsigned outer = row / (unsigned)p.ne1;
++    const unsigned i2 = outer % (unsigned)p.ne2;
++    const unsigned i3 = outer / (unsigned)p.ne2;
++    if (i3 >= (unsigned)p.ne3) return;
++    const char *src = (const char *)p.src0 + i1*p.nb01 + i2*p.nb02 + i3*p.nb03;
++    char *dst = (char *)p.dst + i1*p.nb1 + i2*p.nb2 + i3*p.nb3;
++    tesla_centered_norm<false>((const float *)src, (float *)dst, (unsigned)p.ne0, p.eps, partial, errors);
++}
++
++extern "C" __global__ void __launch_bounds__(128) tesla_group_norm_f32(tesla_group_norm_params p) {
++    __shared__ float partial[128], errors[128];
++    const unsigned block = (unsigned)blockIdx.y * gridDim.x + blockIdx.x;
++    const unsigned batch = block / p.groups_per_batch;
++    if (batch >= p.batches) return;
++    const unsigned start = (block % p.groups_per_batch) * p.group_elems;
++    const unsigned left = p.batch_elems - start;
++    const unsigned width = left < p.group_elems ? left : p.group_elems;
++    const unsigned long long offset = (unsigned long long)batch * p.batch_elems + start;
++    tesla_centered_norm<true>((const float *)p.src + offset, (float *)p.dst + offset, width, p.eps, partial, errors);
++}
++
+ /* Blocks own rows; folding row ids across x and y keeps both sm_1x grid axes
+  * within 65535 while the loop covers larger tensors. */
+ extern "C" __global__ void tesla_rms_norm_f32(tesla_norm_params p) {
+diff --git a/ggml/src/ggml-tesla/tesla-kernels.cu b/ggml/src/ggml-tesla/tesla-kernels.cu
+index 8ebf68b..a1f0cb5 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels.cu
+@@ -17,6 +17,7 @@
+ #include "tesla-kernels-attn.cu"
+ #include "tesla-kernels-fattn.cu"
+ #include "tesla-kernels-act.cu"
++#include "tesla-kernels-image.cu"
+ #include "tesla-kernels-setrows.cu"
+ #include "tesla-kernels-ssmconv.cu"
+ #include "tesla-kernels-concat.cu"
+diff --git a/ggml/src/ggml-tesla/tesla-ops-act.cpp b/ggml/src/ggml-tesla/tesla-ops-act.cpp
+index 93c6e7e..afa559a 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-act.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-act.cpp
+@@ -69,6 +69,10 @@ bool tesla_act_supported(const ggml_tensor *op) {
+             if (!tesla_act_f32(a) || !tesla_act_f32(op) || !ggml_is_contiguous_rows(a) ||
+                 !ggml_is_contiguous_rows(op) || !ggml_are_same_shape(a, op)) return false;
+             const int32_t subop = (int32_t)ggml_get_unary_op(op);
++            // The newer unary ops check f32 alignment of every active row stride (review r110: a 6-byte row pitch
++            // view reached GELU_QUICK); SILU and GELU keep their original admission.
++            if (subop == GGML_UNARY_OP_TANH || subop == GGML_UNARY_OP_RELU || subop == GGML_UNARY_OP_GELU_QUICK)
++                return tesla_writable_f32_rows(op);
+             return subop == GGML_UNARY_OP_SILU || subop == GGML_UNARY_OP_GELU;
+         }
+         case GGML_OP_SCALE: {
+@@ -115,8 +119,15 @@ bool tesla_act_compute(const ggml_tensor *op) {
+         }
+     } else if (op->op == GGML_OP_UNARY) {
+         p.kind = TESLA_ACT_KIND_UNARY;
+-        p.subop = ggml_get_unary_op(op) == GGML_UNARY_OP_SILU ? TESLA_ACT_UNARY_SILU : TESLA_ACT_UNARY_GELU;
+-        if (p.subop == TESLA_ACT_UNARY_SILU) fast_kernel = "tesla_silu_f32_contig";
++        const ggml_unary_op u = ggml_get_unary_op(op);
++        switch (u) {
++            case GGML_UNARY_OP_SILU: p.subop = TESLA_ACT_UNARY_SILU; fast_kernel = "tesla_silu_f32_contig"; break;
++            case GGML_UNARY_OP_TANH: p.subop = TESLA_ACT_UNARY_TANH; fast_kernel = "tesla_tanh_f32_contig"; break;
++            case GGML_UNARY_OP_RELU: p.subop = TESLA_ACT_UNARY_RELU; fast_kernel = "tesla_relu_f32_contig"; break;
++            case GGML_UNARY_OP_GELU: p.subop = TESLA_ACT_UNARY_GELU; break;
++            case GGML_UNARY_OP_GELU_QUICK: p.subop = TESLA_ACT_UNARY_GELU_QUICK; break;
++            default: return false;
++        }
+     } else if (op->op == GGML_OP_SCALE) {
+         p.kind = TESLA_ACT_KIND_SCALE;
+         std::memcpy(&p.scale, op->op_params, sizeof(float));
+diff --git a/ggml/src/ggml-tesla/tesla-ops-attn.cpp b/ggml/src/ggml-tesla/tesla-ops-attn.cpp
+index d4ddaf8..b1fea20 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-attn.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-attn.cpp
+@@ -49,22 +49,23 @@ static bool tesla_attn_span_fits(const ggml_tensor * t, uint64_t last_bytes) {
+     return span <= limit;
+ }
+ 
+-static bool tesla_float_layout_ok(const ggml_tensor * op) {
++static bool tesla_float_layout_ok(const ggml_tensor * op, ggml_type right_type = GGML_TYPE_F32) {
+     if (op == nullptr || op->op != GGML_OP_MUL_MAT || op->src[2] != nullptr) return false;
+     const ggml_tensor * a = op->src[0];
+     const ggml_tensor * b = op->src[1];
+     if (!tesla_attn_dims_ok(a) || !tesla_attn_dims_ok(b) || !tesla_attn_dims_ok(op)) return false;
+     if ((a->type != GGML_TYPE_F32 && a->type != GGML_TYPE_F16) ||
+-        b->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
++        b->type != right_type || op->type != GGML_TYPE_F32) return false;
+     const size_t elem = ggml_type_size(a->type);
+-    if (a->nb[0] == 0 || b->nb[0] != sizeof(float) || op->nb[0] != sizeof(float)) return false;
++    const size_t right_elem = right_type == GGML_TYPE_F16 ? sizeof(uint16_t) : sizeof(float);
++    if (a->nb[0] == 0 || b->nb[0] != right_elem || op->nb[0] != sizeof(float)) return false;
+ 
+     if (a->ne[0] != b->ne[0] || a->ne[1] != op->ne[0] ||
+         b->ne[1] != op->ne[1] || b->ne[2] != op->ne[2] || b->ne[3] != op->ne[3] ||
+         b->ne[2] % a->ne[2] != 0 || b->ne[3] % a->ne[3] != 0) return false;
+ 
+     if (!tesla_attn_aligned(a, elem, 0) ||
+-        !tesla_attn_aligned(b, 4u, 0) ||
++        !tesla_attn_aligned(b, right_elem, 0) ||
+         !tesla_attn_aligned(op, 4u, 0)) return false;
+     // F32 and F16 strides are consumed as byte offsets; reject values that
+     // would overflow the device-side 32-bit offset arithmetic used by sm_11.
+@@ -75,7 +76,7 @@ static bool tesla_float_layout_ok(const ggml_tensor * op) {
+     };
+     for (size_t v : strides) if (v > std::numeric_limits<uint32_t>::max()) return false;
+     if (!tesla_attn_span_fits(a, a->type == GGML_TYPE_F16 ? 2u : 4u) ||
+-        !tesla_attn_span_fits(b, sizeof(float)) ||
++        !tesla_attn_span_fits(b, right_elem) ||
+         !tesla_attn_span_fits(op, sizeof(float))) return false;
+     return true;
+ }
+@@ -98,10 +99,18 @@ bool tesla_attn_supported(const ggml_tensor * op) {
+ }
+ 
+ bool tesla_float_gemm_supported(const ggml_tensor * op) {
+-    if (!op || !op->src[0] || !op->src[1] || op->src[1]->ne[1] < TESLA_FLOAT_MM_COLS / 2 ||
+-        (op->src[0]->type != GGML_TYPE_F32 && op->src[0]->type != GGML_TYPE_F16)) return false;
+-    const char *setting = std::getenv("GGML_TESLA_F32_GEMM");
+-    if ((setting && std::strcmp(setting, "0") == 0) || !tesla_float_layout_ok(op)) return false;
++    if (!op || !op->src[0] || !op->src[1]) return false;
++    if (op->src[1]->type == GGML_TYPE_F16) {
++        if (op->src[0]->type != GGML_TYPE_F16 || !ggml_is_contiguous(op) ||
++            !tesla_float_layout_ok(op, GGML_TYPE_F16)) return false;
++        static const bool fits = tesla::kernel_zero_local("tesla_mul_mat_f16_f16");
++        if (!fits) return false;
++    } else {
++        if (op->src[1]->ne[1] < TESLA_FLOAT_MM_COLS / 2 ||
++            (op->src[0]->type != GGML_TYPE_F32 && op->src[0]->type != GGML_TYPE_F16)) return false;
++        const char *setting = std::getenv("GGML_TESLA_F32_GEMM");
++        if ((setting && std::strcmp(setting, "0") == 0) || !tesla_float_layout_ok(op)) return false;
++    }
+     const ggml_tensor *b = op->src[1];
+     const uint64_t batch = (uint64_t)b->ne[2] * b->ne[3];
+     const uint64_t tiles = ((uint64_t)b->ne[1] + TESLA_FLOAT_MM_COLS - 1) / TESLA_FLOAT_MM_COLS;
+@@ -131,7 +140,9 @@ bool tesla_float_gemm_compute(const ggml_tensor * op) {
+     tesla_attn_fill(op, p);
+     const unsigned gx = ((unsigned)p.nrows + TESLA_FLOAT_MM_ROWS - 1) / TESLA_FLOAT_MM_ROWS;
+     const unsigned gy = (((unsigned)p.ncols_dst + TESLA_FLOAT_MM_COLS - 1) / TESLA_FLOAT_MM_COLS) * p.ne12 * p.ne13;
+-    return tesla::launch(p.type0 == GGML_TYPE_F16 ? "tesla_mul_mat_f16" : "tesla_mul_mat_f32",
++    const char *kernel = op->src[1]->type == GGML_TYPE_F16 ? "tesla_mul_mat_f16_f16" :
++                         p.type0 == GGML_TYPE_F16 ? "tesla_mul_mat_f16" : "tesla_mul_mat_f32";
++    return tesla::launch(kernel,
+                          gx, gy, TESLA_FLOAT_MM_THREADS, &p, sizeof(p));
+ }
+ 
+diff --git a/ggml/src/ggml-tesla/tesla-ops-image.cpp b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+new file mode 100644
+index 0000000..58cab0e
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+@@ -0,0 +1,95 @@
++#include "ggml.h"
++#include "tesla-abi-image.h"
++#include "tesla-driver.h"
++
++#include <algorithm>
++#include <climits>
++#include <cstring>
++
++// Bound the entire byte span, including gaps in an input view. The signed
++// limit also matches the CPU IM2COL channel and batch byte offsets.
++static bool image_layout(const ggml_tensor *t, unsigned elem) {
++    if (!t || tesla::tensor_address(t) % elem) return false;
++    uint64_t span = elem;
++    for (int d = 0; d < 4; ++d) {
++        if (t->ne[d] < 1 || t->ne[d] > INT_MAX || t->nb[d] > INT_MAX || t->nb[d] % elem) return false;
++        span += (t->ne[d] - 1) * (uint64_t)t->nb[d];
++        if (span > INT_MAX) return false;
++    }
++    return true;
++}
++
++static bool conv_axis(int64_t in, int64_t out, int64_t kernel, int stride, int pad, int dilation) {
++    if (kernel < 1 || kernel > INT_MAX || stride < 1 || pad < 0 || dilation < 1) return false;
++    const int64_t reach = (kernel - 1) * dilation;
++    return (out - 1) * stride + reach <= INT_MAX &&
++           (in + 2LL * pad - reach - 1) / stride + 1 == out;
++}
++
++static unsigned image_grid_x(unsigned width) {
++    return std::min(65535u, 1u + (width - 1) / TESLA_IMAGE_THREADS);
++}
++
++bool tesla_im2col(const ggml_tensor *op, bool launch) {
++    const ggml_tensor *w = op->src[0], *image = op->src[1];
++    if (!w || !image || op->src[2] || image->type != GGML_TYPE_F32 ||
++        (op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) ||
++        !image_layout(image, 4) || !image_layout(op, ggml_type_size(op->type)) ||
++        !ggml_is_contiguous(op)) return false;
++    const int32_t *v = op->op_params;
++    if (v[6] != 1 || image->nb[0] != 4 ||
++        (image->ne[1] > 1 && image->nb[1] != (size_t)image->ne[0] * 4) ||
++        w->ne[2] != image->ne[2] || image->ne[3] != op->ne[3] ||
++        !conv_axis(image->ne[0], op->ne[1], w->ne[0], v[0], v[2], v[4]) ||
++        !conv_axis(image->ne[1], op->ne[2], w->ne[1], v[1], v[3], v[5]) ||
++        w->ne[0] * w->ne[1] > op->ne[0] ||
++        w->ne[0] * w->ne[1] * w->ne[2] != op->ne[0]) return false;
++    static const bool f16_ok = tesla::kernel_zero_local("tesla_im2col_f16");
++    static const bool f32_ok = tesla::kernel_zero_local("tesla_im2col_f32");
++    if (!(op->type == GGML_TYPE_F16 ? f16_ok : f32_ok)) return false;
++    if (!launch) return true;
++    if (!image->data || !op->data) return false;
++    tesla_im2col_params p = {};
++    p.src = (uintptr_t)image->data;
++    p.dst = (uintptr_t)op->data;
++    p.iw = image->ne[0]; p.ih = image->ne[1];
++    p.ow = op->ne[1]; p.oh = op->ne[2];
++    p.kw = w->ne[0]; p.kh = w->ne[1];
++    p.patch = op->ne[0]; p.positions = op->ne[1] * op->ne[2] * op->ne[3];
++    p.channel_pitch = image->nb[2] / 4; p.batch_pitch = image->nb[3] / 4;
++    p.sx = v[0]; p.sy = v[1]; p.px = v[2]; p.py = v[3]; p.dx = v[4]; p.dy = v[5];
++    return tesla::launch(op->type == GGML_TYPE_F16 ? "tesla_im2col_f16" : "tesla_im2col_f32",
++                         image_grid_x(p.patch), std::min(65535u, p.positions), TESLA_IMAGE_THREADS, &p, sizeof(p));
++}
++
++static bool nearest_axis(unsigned in, unsigned out, bool align, uint32_t &factor, uint32_t &bits) {
++    if (out > (1u << 23) || in > (1u << 23)) return false;
++    const float scale = align && in > 1 && out > 1 ? (float)(out - 1) / (in - 1) : (float)out / in;
++    factor = (unsigned)scale;
++    if ((float)factor != scale) factor = 0;
++    std::memcpy(&bits, &scale, sizeof(bits));
++    return (unsigned)((float)(out - 1) / scale) < in;
++}
++
++bool tesla_upscale(const ggml_tensor *op, bool launch) {
++    const ggml_tensor *src = op->src[0];
++    const uint32_t mode = op->op_params[0];
++    if (!src || op->src[1] || src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
++        (mode & ~GGML_SCALE_FLAG_ALIGN_CORNERS) != GGML_SCALE_MODE_NEAREST ||
++        !image_layout(src, 4) || !image_layout(op, 4) || !ggml_is_contiguous(op)) return false;
++    tesla_upscale_params p = {};
++    for (int d = 0; d < 4; ++d) {
++        if (!nearest_axis(src->ne[d], op->ne[d], d < 2 && (mode & GGML_SCALE_FLAG_ALIGN_CORNERS),
++                          p.factor[d], p.scale_bits[d])) return false;
++        p.extent[d] = op->ne[d];
++        p.pitch[d] = src->nb[d] / 4;
++    }
++    static const bool fits = tesla::kernel_zero_local("tesla_upscale_nearest");
++    if (!fits || !launch) return fits;
++    if (!src->data || !op->data) return false;
++    p.src = (uintptr_t)src->data;
++    p.dst = (uintptr_t)op->data;
++    p.rows = op->ne[1] * op->ne[2] * op->ne[3];
++    return tesla::launch("tesla_upscale_nearest", image_grid_x(p.extent[0]), std::min(65535u, p.rows),
++                         TESLA_IMAGE_THREADS, &p, sizeof(p));
++}
+diff --git a/ggml/src/ggml-tesla/tesla-ops-norm.cpp b/ggml/src/ggml-tesla/tesla-ops-norm.cpp
+index 6818e03..995329b 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-norm.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-norm.cpp
+@@ -36,15 +36,42 @@ static bool tesla_norm_supported_binary(const ggml_tensor * op) {
+     return tesla_smallops_grid(count, gx, gy);
+ }
+ 
++// Only nonempty groups need blocks. The CPU clamps the end of each ceiling-sized
++// channel group, which can leave both a short group and unused trailing groups.
++static bool tesla_group_norm_plan(const ggml_tensor *op, tesla_group_norm_params &p, unsigned &gx, unsigned &gy) {
++    const ggml_tensor *x = op->src[0];
++    if (!tesla_norm_f32_rows(x) || !tesla_norm_f32_rows(op) || !ggml_are_same_shape(x, op) ||
++        !ggml_is_contiguous(x) || !ggml_is_contiguous(op) || !tesla_writable_f32_rows(op)) return false;
++    const int32_t groups = ggml_get_op_params_i32(op, 0);
++    p.eps = ggml_get_op_params_f32(op, 1);
++    if (groups <= 0 || groups > x->ne[2] || !(p.eps >= 0.0f) || !std::isfinite(p.eps)) return false;
++    const uint64_t plane = (uint64_t)x->ne[0] * x->ne[1];
++    if (plane > (uint64_t)std::numeric_limits<int32_t>::max() / x->ne[2]) return false;
++    const uint32_t channels = (uint32_t)x->ne[2];
++    const uint32_t per_group = 1 + (channels - 1) / groups;
++    p.group_elems = (uint32_t)plane * per_group;
++    p.batch_elems = (uint32_t)plane * channels;
++    p.groups_per_batch = 1 + (channels - 1) / per_group;
++    p.batches = (uint32_t)x->ne[3];
++    return tesla_smallops_block_grid((uint64_t)p.groups_per_batch * p.batches, gx, gy);
++}
++
+ bool tesla_norm_supported(const ggml_tensor * op) {
+     if (op == nullptr) return false;
+     switch (op->op) {
+         case GGML_OP_ADD:
+         case GGML_OP_MUL:
+             return tesla_norm_supported_binary(op);
++        case GGML_OP_GROUP_NORM: {
++            tesla_group_norm_params p{};
++            unsigned gx, gy;
++            return tesla_group_norm_plan(op, p, gx, gy);
++        }
++        case GGML_OP_NORM:
+         case GGML_OP_RMS_NORM: {
+             const ggml_tensor * x = op->src[0];
+             if (!tesla_norm_f32_rows(x) || !tesla_norm_f32_rows(op) || !ggml_are_same_shape(x, op)) return false;
++            if (op->op == GGML_OP_NORM && !tesla_writable_f32_rows(op)) return false;
+             float eps;
+             std::memcpy(&eps, op->op_params, sizeof(eps));
+             if (!(eps >= 0.0f) || !std::isfinite(eps)) return false;
+@@ -53,8 +80,8 @@ bool tesla_norm_supported(const ggml_tensor * op) {
+                 if ((uint64_t)x->ne[i] > std::numeric_limits<uint64_t>::max() / rows) return false;
+                 rows *= (uint64_t)x->ne[i];
+             }
+-            const uint64_t gx = std::min<uint64_t>(rows, 65535u);
+-            return (1u + (rows - 1u) / gx) <= 65535u;
++            unsigned gx, gy;
++            return tesla_smallops_block_grid(rows, gx, gy);
+         }
+         default:
+             return false;
+@@ -155,19 +182,27 @@ static void tesla_norm_fill_params(const ggml_tensor * op, tesla_norm_params & p
+ }
+ 
+ bool tesla_norm_compute(const ggml_tensor * op) {
+-    if (!tesla_norm_supported(op) || op->src[0]->data == nullptr || op->data == nullptr) return false;
++    if (!op || !op->src[0] || !op->src[0]->data || !op->data) return false;
+     unsigned gx, gy;
+-    if (op->op == GGML_OP_RMS_NORM) {
+-        if (tesla_rms_small_shape(op)) {
++    if (op->op == GGML_OP_GROUP_NORM) {
++        tesla_group_norm_params p{};
++        if (!tesla_group_norm_plan(op, p, gx, gy)) return false;
++        p.src = (uint64_t)(uintptr_t)op->src[0]->data;
++        p.dst = (uint64_t)(uintptr_t)op->data;
++        return tesla::launch("tesla_group_norm_f32", gx, gy, 128u, &p, sizeof(p));
++    }
++    if (!tesla_norm_supported(op)) return false;
++    if (op->op == GGML_OP_RMS_NORM || op->op == GGML_OP_NORM) {
++        if (op->op == GGML_OP_RMS_NORM && tesla_rms_small_shape(op)) {
+             return tesla_launch_rms_rows(op, op, nullptr, false, true);
+         }
+         tesla_norm_params p{};
+         tesla_norm_fill_params(op, p);
+         std::memcpy(&p.eps, op->op_params, sizeof(p.eps));
+         const uint64_t rows = (uint64_t)p.ne1 * (uint64_t)p.ne2 * (uint64_t)p.ne3;
+-        gx = (unsigned)std::min<uint64_t>(rows, 65535u);
+-        gy = (unsigned)(1u + (rows - 1u) / gx);
+-        return tesla::launch("tesla_rms_norm_f32", gx, gy, 128u, &p, sizeof(p));
++        if (!tesla_smallops_block_grid(rows, gx, gy)) return false;
++        const char *kernel = op->op == GGML_OP_NORM ? "tesla_norm_f32" : "tesla_rms_norm_f32";
++        return tesla::launch(kernel, gx, gy, 128u, &p, sizeof(p));
+     }
+     const ggml_tensor *b = op->src[1];
+     if (b->data == nullptr) return false;
+diff --git a/ggml/src/ggml-tesla/tesla-smallops.h b/ggml/src/ggml-tesla/tesla-smallops.h
+index 7c8dc31..7b0ff90 100644
+--- a/ggml/src/ggml-tesla/tesla-smallops.h
++++ b/ggml/src/ggml-tesla/tesla-smallops.h
+@@ -17,17 +17,22 @@ inline bool tesla_smallops_enabled() {
+     return enabled;
+ }
+ 
+-inline bool tesla_smallops_grid(uint64_t count, unsigned &gx, unsigned &gy) {
++inline bool tesla_smallops_block_grid(uint64_t blocks, unsigned &gx, unsigned &gy) {
+     const uint64_t axis = 65535u;
+-    const uint64_t max_blocks = axis * axis;
++    if (blocks == 0 || blocks > axis * axis) return false;
++    gx = (unsigned)std::min(blocks, axis);
++    gy = (unsigned)(1 + (blocks - 1) / gx);
++    return true;
++}
++
++inline bool tesla_smallops_grid(uint64_t count, unsigned &gx, unsigned &gy) {
++    const uint64_t max_blocks = uint64_t(65535) * 65535;
+     // Preserve the legacy supported range. The generic grid-stride kernels
+     // cover a second pass if correcting the divisor would exceed this grid.
+     if (count == 0 || count > max_blocks * 256u) return false;
+     const unsigned divisor = tesla_smallops_enabled() ? TESLA_SMALLOPS_THREADS : 256u;
+     const uint64_t blocks = std::min(max_blocks, 1 + (count - 1) / divisor);
+-    gx = (unsigned)std::min(blocks, axis);
+-    gy = (unsigned)(1 + (blocks - 1) / gx);
+-    return true;
++    return tesla_smallops_block_grid(blocks, gx, gy);
+ }
+ 
+ inline bool tesla_smallops_contiguous(const ggml_tensor *op, uint64_t count) {
+@@ -36,6 +41,22 @@ inline bool tesla_smallops_contiguous(const ggml_tensor *op, uint64_t count) {
+            (op->src[1] == nullptr || ggml_is_contiguous(op->src[1]));
+ }
+ 
++// For unary F32 kernels, a padded source is fine, but concurrent output rows
++// need distinct storage. In-place ggml constructors inherit the source mapping.
++inline bool tesla_writable_f32_rows(const ggml_tensor *op) {
++    const ggml_tensor *src = op->src[0];
++    if ((src->view_offs | op->view_offs) % sizeof(float)) return false;
++    size_t span = (size_t)op->ne[0] * sizeof(float);
++    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
++        if (op->ne[i] == 1) continue;
++        if ((src->nb[i] | op->nb[i]) % sizeof(float) || op->nb[i] < span) return false;
++        const size_t steps = (size_t)(op->ne[i] - 1);
++        if (op->nb[i] > (SIZE_MAX - span) / steps) return false;
++        span += steps * op->nb[i];
++    }
++    return true;
++}
++
+ inline tesla_smallops_params tesla_smallops_args(const ggml_tensor *op, uint64_t count) {
+     return { (uint64_t)(uintptr_t)op->src[0]->data,
+              op->src[1] ? (uint64_t)(uintptr_t)op->src[1]->data : 0,
