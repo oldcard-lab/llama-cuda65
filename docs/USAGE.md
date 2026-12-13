@@ -164,6 +164,13 @@ Nano 105 ms per frame on the card (9.5 fps) vs 232 ms on the CPU; Tiny 305 vs 50
 the CPU (raw outputs within 1e-4). Needs CONV_2D_DW, POOL_2D, SIGMOID and the channel-broadcast ADD (p103); with an
 older build the graph fails on an unsupported op and the program prints garbage.
 
+## Face detection and recognition (SCRFD + ArcFace via ggml)
+
+A ggml port of InsightFace SCRFD `det_10g` (640x640) and ArcFace `w600k_r50` (112x112) runs on this ggml: SCRFD
+1503 ms on the card vs 2367 ms on the CPU, ArcFace 492 vs 1018 ms, outputs within 5e-6 of the CPU and face embeddings
+cos 0.9998+ vs onnxruntime end to end. CONV_2D picks per shape between the direct kernels and an internal IM2COL + GEMM
+route (p104); with p103 the card was slower than the CPU on these graphs.
+
 ## Switches
 
 Each new kernel has an off switch that restores the previous path, for bisecting problems:
@@ -175,4 +182,7 @@ Each new kernel has an off switch that restores the previous path, for bisecting
 `GGML_TESLA_FA_UNFUSED=0` runs head-64 prompt attention (from 256 queries, or 128 with >= 1024 keys) in one kernel again, and `GGML_TESLA_FA_ROWS16=0` makes that
 kernel use 8 query rows per block; `GGML_TESLA_FA_TRACE=1` prints the plan chosen for each unfused attention op.
 `GGML_TESLA_Q8_K640=0` restores the previous Q8_0 decode kernel at K = 640.
+`GGML_TESLA_CONV2D=gemm` / `=direct` forces one CONV_2D route for every convolution (default: chosen per shape;
+direct only for stride 1 with output channels a multiple of 64 on 16x16-tiled planes, under 8 input channels, and
+the RGB output conv of a large image).
 `GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.

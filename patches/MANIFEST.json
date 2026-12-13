@@ -5,68 +5,72 @@
   "patches": [
     {
       "file": "0001-ggml-ggml-tesla-backend-for-compute-capability-1.x-N.patch",
-      "sha256": "cee727a1bf7d1f374685fa65554ca391eee2ba21db9593b50ac1a1db39e62e8d"
+      "sha256": "fa95731ca6bb2d76eb2acdb8e3b153982d90d9a2df0f7c15f879cd5813deee8c"
     },
     {
       "file": "0002-tests-flash-attention-head-size-32-cases-for-test-ba.patch",
-      "sha256": "c0a0f49e759709d164a003c61e60d3e8908fdf878ccc5e34a8518f64a1f7b13b"
+      "sha256": "87eb555394d868ebd7c70d4760657bdaa2dbadde89c1e3e5b4a37dabcba62689"
     },
     {
       "file": "0003-common-FunctionGemma-tool-call-parser.patch",
-      "sha256": "e0d9c0b06a50c804ea4a2a9d3bfaac372deb826ebedb041b249b602f5c2475a1"
+      "sha256": "a223edea6811b7efca6b61f59d5414a318a0a188b2c3d82a2940b2aae2b75e2d"
     },
     {
       "file": "0004-ggml-tesla-K-quant-prompt-GEMMs-dequantize-each-weig.patch",
-      "sha256": "4a249644953f1b2d2cb5299626e84c870f6c7071fc52ea1e90648578e6082e0b"
+      "sha256": "2cc6a8f34a3a6d2818b96f03c03134fff67060c0f4ff7cdac7dabbcb792eddc1"
     },
     {
       "file": "0005-ggml-tesla-coalesced-Q4_K-staging-producer-per-type-.patch",
-      "sha256": "53e54ef9bd842182a0c873459131ec10fcdaf3ac687ef85f7f63244ccee402ae"
+      "sha256": "4b85a2811f00aefbdf0bfc81a311139fb2fa66fdfe5a1b52a57ea1bc4e0c084e"
     },
     {
       "file": "0006-ggml-tesla-coalesced-Q6_K-staging-producer-both-K-qu.patch",
-      "sha256": "24141b1923fb579862c87b32e1161b0465a1a4f6518afb8a5b836d4c470a0423"
+      "sha256": "a18bd69a3cb2e02a4f6b03b766bcee8670f36707754920a85e16527a1117e80d"
     },
     {
       "file": "0007-ggml-tesla-repair-misaligned-MUL_MAT-operands-at-dis.patch",
-      "sha256": "0bc12a30c6a42041dd77d33aba0ddacf1842ca3c0418f2eb429ea6798f267c67"
+      "sha256": "701e66a5fa06260afe0cb573d27111d97ecf555ea82867320fc565acc22b91b3"
     },
     {
       "file": "0008-ggml-tesla-flash-attention-prompt-kernel-for-head-si.patch",
-      "sha256": "49f46b4944aa0034bd09a5f36e736a133b942736e537dd0b279d3fded5f1a5fb"
+      "sha256": "2fb9a5ea759491fd459c1396ced50b83c8dd6a26779120ee19810a2a680025bb"
     },
     {
       "file": "0009-ggml-tesla-unfused-flash-attention-prompt-path-for-h.patch",
-      "sha256": "edb62269307c07e882d7470357b7bf3c6fca1702cdb01692edb3353b9442daac"
+      "sha256": "b14d281f62f037066d5565d0858c67569be453c6bdae247e52c8eb7744b5a34d"
     },
     {
       "file": "0010-ggml-tesla-unfused-flash-attention-path-only-for-lon.patch",
-      "sha256": "f1d74c895a2498f837e60b11ebb3e80f3e01c5011177bfc71b745f69b2fb25b7"
+      "sha256": "b4aebb609dabec224581cd296832e032bc005c64d6acd575368f9b89f1723ce6"
     },
     {
       "file": "0011-ggml-tesla-faster-Q8_0-decode-kernel-also-at-K-640.patch",
-      "sha256": "aeae872f9580270071f34d045d12355ec784a6387d5d8f9930654a08c22739d2"
+      "sha256": "805b6fb621267c842e4fa473f65971ab31af02d83df61b8aea90d167c5c78311"
     },
     {
       "file": "0012-ggml-tesla-speech-and-image-generation-norms-convolu.patch",
-      "sha256": "093417846e193b4b5b6f04bd9c3e99b97cd0cb9b244f1d8a78350ca9dbfb1826"
+      "sha256": "ff10c42a3cf600a6119f352127eb5d27edc7c7303739c4d20fdf73590a33df6d"
     },
     {
       "file": "0013-ggml-tesla-direct-2-D-convolution.patch",
-      "sha256": "979f54434222b4fb7698d23b9f3300138dcb295d06057727a7696903ae1f14bb"
+      "sha256": "09c1986e4c1b2239a67da2b6910badde0397a83d3c158dee2f831359cbdcf70d"
     },
     {
       "file": "0014-ggml-tesla-speech-decoder-ops-GELU_ERF-EXP-SIN-COS-C.patch",
-      "sha256": "a3d8dfbb678badef35977e9fbb4ccae37b2bb24b76fd7d1bc24732cf3376db86"
+      "sha256": "c2a0e22599d3785be93e5b3244fb8b0e7f24afc08148ee57e2bffee7947bcc5b"
     },
     {
       "file": "0015-ggml-tesla-faster-stride-2-and-1x1-convolutions.patch",
-      "sha256": "89ef680668ac3b0c180363f60b92cadd545677d6f6b008237484bd2267c1464f"
+      "sha256": "a584b1f01093ad5f38623de5627ebef60149b3d2f2f7a6840e7372333ea55eab"
     },
     {
       "file": "0016-ggml-tesla-object-detection-ops-depthwise-convolutio.patch",
-      "sha256": "0436ba7962454f43015342645c16eb3b105a24be463c4bf48b0d4581e40bf48d"
+      "sha256": "7183f4c98c535b023e7656ed2c40103a136f48b7c6989dff09a0ba0fb7fce1df"
+    },
+    {
+      "file": "0017-ggml-tesla-convolution-through-im2col-GEMM-where-it-.patch",
+      "sha256": "76c5b1c06994b25c0985722e3f39b6407bf8c9bcbb85d56451328e8ddca58d6b"
     }
   ],
-  "tree": "b2d056594f4c73413a19e40186681ae03182d661"
+  "tree": "066537d9d7997a5153d9328a5d3305cde227374a"
 }

@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Sun, 13 Dec 2026 08:52:28 -0600
+Subject: [PATCH 17/17] ggml-tesla: convolution through im2col + GEMM where it
+ is faster
+
+2-D convolution can now run as im2col into a bounded scratch buffer
+followed by the f32 matrix multiply, writing the output layout directly.
+The route is chosen per layer shape from measurements on the card: the
+direct kernels stay for stride-1 layers with channel counts that fill
+their tiles (as in SDXS), the GEMM route takes the rest. InsightFace face
+detection (SCRFD, 640x640) runs in 1.50 s against 2.37 s on the CPU and
+face recognition (ArcFace) in 492 ms against 1018 ms, with outputs within
+5e-6 of the CPU. GGML_TESLA_CONV2D=gemm or =direct forces one route.
+---
+ ggml/src/ggml-tesla/ggml-tesla.cpp      |  10 +-
+ ggml/src/ggml-tesla/tesla-driver.cpp    |   7 +-
+ ggml/src/ggml-tesla/tesla-driver.h      |   2 +-
+ ggml/src/ggml-tesla/tesla-ops-image.cpp | 133 +++++++++++++++++++++++-
+ 4 files changed, 140 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-tesla/ggml-tesla.cpp b/ggml/src/ggml-tesla/ggml-tesla.cpp
+index d33f4fb..975a50c 100644
+--- a/ggml/src/ggml-tesla/ggml-tesla.cpp
++++ b/ggml/src/ggml-tesla/ggml-tesla.cpp
+@@ -22,7 +22,7 @@ bool tesla_attn_compute(const ggml_tensor * op);
+ bool tesla_float_gemm_supported(const ggml_tensor * op);
+ bool tesla_float_gemm_compute(const ggml_tensor * op);
+ bool tesla_im2col(const ggml_tensor * op, bool launch);
+-bool tesla_conv2d(const ggml_tensor * op, bool launch);
++bool tesla_conv2d(const ggml_tensor * op, bool launch, bool *used_gemm = nullptr);
+ bool tesla_conv2d_dw(const ggml_tensor * op, bool launch);
+ bool tesla_pool2d(const ggml_tensor * op, bool launch);
+ bool tesla_upscale(const ggml_tensor * op, bool launch);
+@@ -1011,7 +1011,7 @@ struct tesla_profile {
+     }
+ };
+ tesla_profile g_profile;
+-std::string tesla_profile_key(const ggml_tensor *n) {
++std::string tesla_profile_key(const ggml_tensor *n, bool conv_used_gemm) {
+     std::string k = ggml_op_desc(n);
+     if (n->src[0]) { k += " "; k += ggml_type_name(n->src[0]->type); }
+     if (n->op == GGML_OP_MUL_MAT && n->src[1]) k += n->src[1]->ne[1] > 1 ? " N>1" : " N=1";
+@@ -1024,6 +1024,7 @@ std::string tesla_profile_key(const ggml_tensor *n) {
+              std::to_string(n->src[0]->ne[2]) + "->" + std::to_string(n->src[0]->ne[3]) + " @" +
+              std::to_string(n->src[1]->ne[0]) + "x" + std::to_string(n->src[1]->ne[1]) + " s" +
+              std::to_string(ggml_get_op_params_i32(n, 0));
++        k += conv_used_gemm ? " gemm" : " direct";
+     }
+     return k;
+ }
+@@ -1607,6 +1608,7 @@ static bool tesla_operands_on_device(const ggml_tensor *node) {
+ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct ggml_cgraph * graph, graph_timing * timing) {
+     bool failed = g_tesla_io_failed;
+     const bool profiling = g_profile.on;
++    bool conv_used_gemm = false;
+     auto t_node = profiling ? host_clock::now() : host_clock::time_point{};
+     if (failed) {
+         GGML_LOG_WARN("ggml-tesla: an earlier tensor copy failed; failing this graph\n");
+@@ -1716,7 +1718,7 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+                 }
+                 break;
+             case GGML_OP_CONV_2D:
+-                if (!tesla_conv2d(node, true)) {
++                if (!tesla_conv2d(node, true, &conv_used_gemm)) {
+                     tesla_log_failure("ggml-tesla: CONV_2D failed", tesla::last_error());
+                     failed = true;
+                 }
+@@ -1777,7 +1779,7 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+             tesla::sync();
+             const auto t = std::chrono::steady_clock::now();
+             std::lock_guard<std::mutex> lock(g_profile.m);
+-            auto &row = g_profile.rows[tesla_profile_key(node)];
++            auto &row = g_profile.rows[tesla_profile_key(node, conv_used_gemm)];
+             row.first += std::chrono::duration<double>(t - t_node).count();
+             row.second += 1;
+             t_node = t;
+diff --git a/ggml/src/ggml-tesla/tesla-driver.cpp b/ggml/src/ggml-tesla/tesla-driver.cpp
+index 42595cd..fb65bb8 100644
+--- a/ggml/src/ggml-tesla/tesla-driver.cpp
++++ b/ggml/src/ggml-tesla/tesla-driver.cpp
+@@ -300,11 +300,12 @@ uint64_t alloc(size_t bytes) {
+     return static_cast<uint64_t>(p);
+ }
+ 
+-void free(uint64_t ptr) {
++bool free(uint64_t ptr) {
+     ensure_current();
+-    if (!ready() || ptr == 0) return;
++    if (!ready() || ptr == 0) return true;
+     CUresult r = p_cuMemFree(static_cast<CUdeviceptr>(ptr));
+-    if (r != CUDA_SUCCESS) fail_cuda("cuMemFree_v2", r);
++    if (r != CUDA_SUCCESS) { fail_cuda("cuMemFree_v2", r); return false; }
++    return true;
+ }
+ 
+ void * host_alloc(size_t bytes) {
+diff --git a/ggml/src/ggml-tesla/tesla-driver.h b/ggml/src/ggml-tesla/tesla-driver.h
+index 53cb203..b4f7d18 100644
+--- a/ggml/src/ggml-tesla/tesla-driver.h
++++ b/ggml/src/ggml-tesla/tesla-driver.h
+@@ -23,7 +23,7 @@ const char *last_error();
+ void        make_current();
+ bool        mem_info(size_t & free, size_t & total);
+ uint64_t    alloc(size_t bytes);
+-void        free(uint64_t ptr);
++bool        free(uint64_t ptr);  // false if the driver reported an error
+ void *      host_alloc(size_t bytes);
+ void        host_free(void * p);
+ bool        h2d(uint64_t dst, const void * src, size_t n);
+diff --git a/ggml/src/ggml-tesla/tesla-ops-image.cpp b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+index 0d73f3a..c812b2a 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-image.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+@@ -1,4 +1,6 @@
+ #include "ggml.h"
++#include "tesla-abi-attn.h"
++#include "tesla-abi-getrows.h"
+ #include "tesla-abi-image.h"
+ #include "tesla-driver.h"
+ 
+@@ -6,6 +8,7 @@
+ #include <climits>
+ #include <cstdlib>
+ #include <cstring>
++#include <string>
+ 
+ // Bound the entire byte span, including gaps in an input view. The signed
+ // limit also matches the CPU IM2COL channel and batch byte offsets.
+@@ -76,7 +79,118 @@ static conv_plan conv_grid(conv_family f, const ggml_tensor *op, bool f32) {
+     return plan;
+ }
+ 
+-bool tesla_conv2d(const ggml_tensor *op, bool launch) {
++// Route rule fitted on the 9600 GT (c126 forced-route A/B, 2026-12-13: SDXS, SCRFD, ArcFace; f16 and f32 filters
++// behave alike). The direct kernels win only where their tiles are full: stride 1 with OC a multiple of 64 and an
++// output plane in 16x16 tiles (SDXS UNet/decoder, ArcFace 64->64 @112), very few input channels, and the RGB output
++// conv of a large image. Everything else (odd channel counts, small planes, stride 2) is faster as IM2COL + GEMM.
++static bool conv_prefers_gemm(int ic, int oc, int kw, int kh, int sx, int sy, int dx, int dy, int ow, int oh) {
++    constexpr int min_ic = 8, direct_oc = 64, direct_tile = 16, rgb_max_oc = 3, rgb_min_pixels = 256*256;
++    if (ic < min_ic || (kw != 1 && kw != 3) || kw != kh || sx > 2 || sy > 2 || dx != 1 || dy != 1) return false;
++    if (oc <= rgb_max_oc && ow*oh >= rgb_min_pixels) return false;
++    if (sx == 1 && sy == 1 && oc % direct_oc == 0 && ow % direct_tile == 0 && oh % direct_tile == 0) return false;
++    return true;
++}
++
++enum class conv_attempt { unavailable, complete, failed };
++
++static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool half) {
++    constexpr int64_t scratch_cap = 24LL << 20;
++    const int64_t k = int64_t(c.kw)*c.kh*c.ic;
++    const int64_t patch_bytes = k*sizeof(float), row_bytes = patch_bytes*c.ow;
++    // The contiguous tensor span checks bound K and the input/output planes.
++    // Each launch handles one batch and one band; CUDA 1.x grids are 16-bit.
++    const int grid_rows = 65535*TESLA_FLOAT_MM_ROWS / c.ow;
++    const int max_oc = std::min(c.oc, 65535*TESLA_FLOAT_MM_COLS);
++    const int index_bytes = half ? sizeof(int32_t) : 0;
++    if (row_bytes > scratch_cap - index_bytes || !grid_rows) return conv_attempt::unavailable;
++    int oc_block = max_oc;
++    if (half) {
++        // Share the budget with expanded filters, always leaving room for one output row.
++        const int64_t budget = std::min(scratch_cap - row_bytes - index_bytes,
++                                        std::max(patch_bytes, scratch_cap/2));
++        oc_block = int(std::min<int64_t>(oc_block, budget / patch_bytes));
++        if (!oc_block) return conv_attempt::unavailable;
++    }
++    const int64_t weight_bytes = half ? oc_block*patch_bytes : 0;
++    const int band_rows = int(std::min<int64_t>(std::min(c.oh, grid_rows),
++                              (scratch_cap - weight_bytes - index_bytes) / row_bytes));
++
++    // Use the same tiled geometries as standalone IM2COL, or its grid-stride
++    // gather for arbitrary dilation, rectangular filters, strides and padding.
++    const int tile = TESLA_IM2COL_TILE, ct = (c.ic + tile - 1)/tile;
++    const int xt = (c.ow + tile - 1)/tile;
++    const bool pointwise = c.kw == 1 && c.kh == 1 && c.sx == 1 && c.sy == 1 && !c.px && !c.py;
++    const bool strip = c.kw == 3 && c.kh == 3 && c.dx == 1 && c.dy == 1 &&
++                       c.sx <= 2 && c.sy <= 2 && c.px <= 1 && c.py <= 1;
++    static const conv_kernel point_kernel("tesla_im2col_point_f32"), strip1("tesla_im2col_3x3_s1_f32"),
++                             strip2("tesla_im2col_3x3_s2_f32"), gather("tesla_im2col_f32"),
++                             mm("tesla_mul_mat_f32"), expand("tesla_get_rows_f16");
++    const conv_kernel *col = &gather;
++    if (pointwise && ct <= 65535 && (band_rows*c.ow + tile - 1)/tile <= 65535 && point_kernel.fits)
++        col = &point_kernel;
++    const conv_kernel &strip_kernel = c.sx == 1 ? strip1 : strip2;
++    if (strip && ct <= 65535 && xt*band_rows <= 65535 && strip_kernel.fits) col = &strip_kernel;
++    if (!col->fits || !mm.fits || (half && !expand.fits)) return conv_attempt::unavailable;
++
++    const int64_t col_bytes = band_rows*row_bytes;
++    const uint64_t scratch = tesla::alloc(size_t(col_bytes + weight_bytes + index_bytes));
++    if (!scratch) return conv_attempt::unavailable;
++    const uint64_t weights = scratch + col_bytes, index = weights + weight_bytes;
++    bool ok = !half || tesla::memset8(index, 0, index_bytes);
++    const int plane = c.ow*c.oh;
++    for (int oc = 0; ok && oc < c.oc; oc += oc_block) {
++        const int count = std::min(oc_block, c.oc - oc);
++        const uint64_t filter = c.weights + oc*k*(half ? 2 : 4);
++        if (half) {
++            // One [K,1] matrix per OC. Broadcast index 0 to all matrices.
++            // Widen once for all bands/batches; activations keep their f32 precision.
++            tesla_get_rows_params g = {};
++            g.src0 = filter; g.src1 = index; g.dst = weights;
++            g.ne00 = k; g.ne01 = g.ne10 = g.ne12 = 1; g.ne11 = count;
++            g.nb02 = 2*k; g.nb2 = patch_bytes; g.type0 = GGML_TYPE_F16;
++            ok = tesla::launch(expand.name, 1, std::min(65535, count), 128, &g, sizeof(g));
++        }
++        tesla_attn_params m = {};
++        m.src0 = scratch; m.src1 = half ? weights : filter;
++        m.nb00 = sizeof(float); m.nb01 = m.nb11 = patch_bytes;
++        m.nb1 = int64_t(plane)*sizeof(float);
++        m.ncols_k = k; m.ncols_dst = count; m.ne02 = m.ne03 = m.ne12 = m.ne13 = 1;
++        m.type0 = GGML_TYPE_F32;
++        tesla_im2col_params p = {};
++        p.dst = scratch; p.iw = c.iw; p.ih = c.ih; p.ow = c.ow;
++        p.kw = c.kw; p.kh = c.kh; p.patch = k; p.channel_pitch = c.iw*c.ih;
++        p.sx = c.sx; p.sy = c.sy; p.px = c.px; p.dx = c.dx; p.dy = c.dy;
++        for (int b = 0; ok && b < batches; ++b) {
++            const uint64_t input = c.src + int64_t(b)*c.ic*p.channel_pitch*sizeof(float);
++            for (int y = 0; ok && y < c.oh; y += band_rows) {
++                p.oh = std::min(band_rows, c.oh-y);
++                p.positions = p.ow*p.oh;
++                p.src = input; p.py = c.py - y*c.sy;
++                unsigned gx = image_grid_x(p.patch), gy = std::min(65535u, p.positions);
++                if (col != &gather) {
++                    gy = ct;
++                    gx = xt*p.oh;
++                    if (col == &point_kernel) {
++                        gx = (p.positions + tile - 1)/tile;
++                        p.src += int64_t(y)*c.ow*sizeof(float);
++                    }
++                }
++                m.nrows = p.positions;
++                m.dst = c.dst + ((int64_t(b)*c.oc + oc)*plane + y*c.ow)*sizeof(float);
++                ok = tesla::launch(col->name, gx, gy, col == &gather ? TESLA_IMAGE_THREADS : TESLA_IM2COL_THREADS,
++                                   &p, sizeof(p)) &&
++                     tesla::launch(mm.name, (m.nrows + TESLA_FLOAT_MM_ROWS-1)/TESLA_FLOAT_MM_ROWS,
++                                   (count + TESLA_FLOAT_MM_COLS-1)/TESLA_FLOAT_MM_COLS,
++                                   TESLA_FLOAT_MM_THREADS, &m, sizeof(m));
++            }
++        }
++    }
++    // A failed release is reported like a failed launch (review r122).
++    const bool released = tesla::free(scratch);
++    return ok && released ? conv_attempt::complete : conv_attempt::failed;
++}
++
++bool tesla_conv2d(const ggml_tensor *op, bool launch, bool *used_gemm) {
+     const ggml_tensor *w = op->src[0], *src = op->src[1];
+     if (!w || !src || op->src[2] || (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32) ||
+         src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+@@ -99,9 +213,10 @@ bool tesla_conv2d(const ggml_tensor *op, bool launch) {
+     // GGML_TESLA_CONV2D=old: the c116 kernels only. =winograd: also the vertical-Winograd 3x3 kernels, which are ~14%
+     // faster but can lose a small output signal to cancellation across many input channels (review r113), so they
+     // are not the default.
+-    static const char *conv_mode = std::getenv("GGML_TESLA_CONV2D");
+-    static const bool old = conv_mode && std::strcmp(conv_mode, "old") == 0;
+-    static const bool winograd = conv_mode && std::strcmp(conv_mode, "winograd") == 0;
++    // The value is copied once: the environment string may not outlive this call (review r122).
++    static const std::string conv_mode = [] { const char *e = std::getenv("GGML_TESLA_CONV2D"); return std::string(e ? e : ""); }();
++    static const bool old = conv_mode == "old";
++    static const bool winograd = conv_mode == "winograd";
+     if (!old) {
+         const bool tiled_oc = op->ne[2] % TESLA_CONV_TUNE_OC == 0;
+         if (w->ne[0] == 1 && w->ne[1] == 1 && v[0] == 1 && v[1] == 1 && v[2] == 0 && v[3] == 0 &&
+@@ -126,6 +241,16 @@ bool tesla_conv2d(const ggml_tensor *op, bool launch) {
+     p.iw = src->ne[0]; p.ih = src->ne[1]; p.ic = src->ne[2]; p.oc = w->ne[3];
+     p.ow = op->ne[0]; p.oh = op->ne[1]; p.kw = w->ne[0]; p.kh = w->ne[1];
+     p.sx = v[0]; p.sy = v[1]; p.px = v[2]; p.py = v[3]; p.dx = v[4]; p.dy = v[5];
++    static const bool force_gemm = conv_mode == "gemm";
++    if (used_gemm) *used_gemm = false;
++    if (force_gemm || (conv_mode.empty() &&
++        conv_prefers_gemm(p.ic, p.oc, p.kw, p.kh, p.sx, p.sy, p.dx, p.dy, p.ow, p.oh))) {
++        const conv_attempt result = conv_gemm(p, op->ne[3], !f32);
++        if (result != conv_attempt::unavailable) {
++            if (used_gemm) *used_gemm = result == conv_attempt::complete;
++            return result == conv_attempt::complete;
++        }
++    }
+     p.x_tiles = plan.x_tiles; p.oc_tiles = plan.oc_tiles;
+     return tesla::launch(plan.kernel->name, plan.gx, plan.gy, plan.threads, &p, sizeof(p));
+ }

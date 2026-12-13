@@ -80,6 +80,7 @@ is why even a few layers on the card help.
 | Direct 2-D convolution (implicit GEMM, no im2col buffer; `--conv-direct on`) | SDXS-512 image 70 -> 22 s (decoder 38 -> 5 s); 7x the CPU |
 | Speech decoder ops, stride-2 and 1x1 convolutions | Soprano 1.51x -> 1.66x real time; SDXS 22 -> 17 s |
 | Depthwise convolution, pooling, SIGMOID, channel-broadcast ADD/MUL, tiled im2col | YOLOX-Nano 105 ms vs CPU 232 ms (Tiny 305 vs 501), same detections |
+| CONV_2D through IM2COL + GEMM where that is faster, route chosen per shape | Face detection SCRFD 640 1.50 s vs CPU 2.37 s, ArcFace 492 vs 1018 ms (direct kernels: 2.78 s / 1.57 s); SDXS unchanged |
 
 ## What did not work (kept for reference)
 
