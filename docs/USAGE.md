@@ -126,7 +126,8 @@ is slower in total time (cold start).
 `llama-tts` takes a backbone and an `-mm` decoder. Soprano-1.1-80M (ggml-org GGUFs, Apache-2.0, English) fits easily:
 
 ```sh
-llama-tts -m Soprano-1.1-80M-Q8_0.gguf -mm mmproj-Soprano-1.1-80M-F16.gguf -ngl 99 -dev TESLA0 -t 4 --temp 0     -p "Text to speak." -o out.wav
+llama-tts -m Soprano-1.1-80M-Q8_0.gguf -mm mmproj-Soprano-1.1-80M-F16.gguf -ngl 99 -dev TESLA0 -t 4 --temp 0 \
+    -p "Text to speak." -o out.wav
 ```
 
 6.9 s of audio in 4.5 s on the card (1.5x real time) vs 12.3 s on a Phenom II X4 CPU (0.6x).
@@ -138,11 +139,14 @@ build of this ggml configured with `-DGGML_MAX_NAME=160` (stable-diffusion.cpp r
 so llama.cpp keeps its own libraries). Then:
 
 ```sh
-sd-cli -m sdxs-512-tinySDdistilled_Q8_0.gguf -p "a red vintage car on a cobblestone street"     --cfg-scale 1.0 --steps 1 -W 512 -H 512 --sampling-method euler_a -t 4 --backend TESLA0 -o out.png
+sd-cli -m sdxs-512-tinySDdistilled_Q8_0.gguf -p "a red vintage car on a cobblestone street" \
+    --cfg-scale 1.0 --steps 1 -W 512 -H 512 --sampling-method euler_a -t 4 --backend TESLA0 \
+    --conv-direct on -o out.png
 ```
 
-SDXS-512 (one step): about 70 s per 512x512 image vs 155 s on the CPU. The largest decoder convolutions stay on the
-CPU; SD-Turbo and larger models do not fit 512 MB.
+SDXS-512 (one step): about 22 s per 512x512 image vs 155 s on the CPU. Pass `--conv-direct on`: the card runs
+convolutions directly (no im2col buffer), and stable-diffusion.cpp's `auto` only measures that on Vulkan, so it would
+pick the im2col path (66 s). SD-Turbo and larger models do not fit 512 MB.
 
 ## Switches
 

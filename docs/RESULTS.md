@@ -77,6 +77,7 @@ is why even a few layers on the card help.
 | Tiled and split-KV flash-attention decode | LFM2.5 decode at depth 2048 26.2 -> 30.1 |
 | In-place ops run where their memory is (backend admission + scheduler rule) | stable-diffusion.cpp and llama-tts run on the card; LLM results unchanged |
 | NORM, GROUP_NORM, TANH, RELU, GELU_QUICK, 2-D IM2COL, f16 x f16 matrix multiply, nearest UPSCALE | SDXS-512 image 155 -> 70 s (diffusion 105 -> 25 s); whisper base.en encode 3.5 -> 2.7 s |
+| Direct 2-D convolution (implicit GEMM, no im2col buffer; `--conv-direct on`) | SDXS-512 image 70 -> 22 s (decoder 38 -> 5 s); 7x the CPU |
 
 ## What did not work (kept for reference)
 

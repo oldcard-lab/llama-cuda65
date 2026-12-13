@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Sat, 12 Dec 2026 23:38:52 -0600
+Subject: [PATCH 13/13] ggml-tesla: direct 2-D convolution
+
+CONV_2D now runs on the card as a direct implicit GEMM with f16 or f32
+kernels. It needs no im2col buffer, so the largest stable-diffusion.cpp
+decoder convolutions fit in 512 MB. With --conv-direct on, an SDXS-512 image
+takes 22 s on the GeForce 9600 GT instead of 66 s on the im2col path and
+155 s on the CPU.
+---
+ ggml/src/ggml-tesla/ggml-tesla.cpp          |   9 +
+ ggml/src/ggml-tesla/tesla-abi-image.h       |  18 ++
+ ggml/src/ggml-tesla/tesla-kernel-abi.h      |   2 +-
+ ggml/src/ggml-tesla/tesla-kernels-conv2d.cu | 174 ++++++++++++++++++++
+ ggml/src/ggml-tesla/tesla-kernels.cu        |   1 +
+ ggml/src/ggml-tesla/tesla-ops-image.cpp     |  49 ++++++
+ 6 files changed, 252 insertions(+), 1 deletion(-)
+ create mode 100644 ggml/src/ggml-tesla/tesla-kernels-conv2d.cu
+
+diff --git a/ggml/src/ggml-tesla/ggml-tesla.cpp b/ggml/src/ggml-tesla/ggml-tesla.cpp
+index d28486b..aa2e8a7 100644
+--- a/ggml/src/ggml-tesla/ggml-tesla.cpp
++++ b/ggml/src/ggml-tesla/ggml-tesla.cpp
+@@ -22,6 +22,7 @@ bool tesla_attn_compute(const ggml_tensor * op);
+ bool tesla_float_gemm_supported(const ggml_tensor * op);
+ bool tesla_float_gemm_compute(const ggml_tensor * op);
+ bool tesla_im2col(const ggml_tensor * op, bool launch);
++bool tesla_conv2d(const ggml_tensor * op, bool launch);
+ bool tesla_upscale(const ggml_tensor * op, bool launch);
+ bool tesla_fattn_supported(const ggml_tensor * op);
+ struct tesla_backend_context;
+@@ -1702,6 +1703,12 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+                     failed = true;
+                 }
+                 break;
++            case GGML_OP_CONV_2D:
++                if (!tesla_conv2d(node, true)) {
++                    tesla_log_failure("ggml-tesla: CONV_2D failed", tesla::last_error());
++                    failed = true;
++                }
++                break;
+             case GGML_OP_IM2COL:
+                 if (!tesla_im2col(node, true)) {
+                     tesla_log_failure("ggml-tesla: IM2COL failed", tesla::last_error());
+@@ -1936,6 +1943,8 @@ static bool tesla_supports_op_impl(const struct ggml_tensor * op) {
+             return tesla_setrows_supported(op);
+         case GGML_OP_SSM_CONV:
+             return tesla_ssmconv_supported(op);
++        case GGML_OP_CONV_2D:
++            return tesla_conv2d(op, false) && tesla_conv_fits(op);
+         case GGML_OP_IM2COL:
+             return tesla_im2col(op, false) && tesla_conv_fits(op);
+         case GGML_OP_UPSCALE:
+diff --git a/ggml/src/ggml-tesla/tesla-abi-image.h b/ggml/src/ggml-tesla/tesla-abi-image.h
+index 1e1fb13..b0ff9d5 100644
+--- a/ggml/src/ggml-tesla/tesla-abi-image.h
++++ b/ggml/src/ggml-tesla/tesla-abi-image.h
+@@ -5,6 +5,24 @@
+ 
+ #define TESLA_IMAGE_THREADS 128u
+ 
++// Full 3x3 tiles: one half-warp across x, four output rows per thread.
++#define TESLA_CONV3_WIDTH 16
++#define TESLA_CONV3_ROWS 4
++#define TESLA_CONV3_GROUPS 8
++#define TESLA_CONV3_RGB_GROUPS 4
++#define TESLA_CONV3_CHANNELS (4 * TESLA_CONV3_GROUPS)
++#define TESLA_CONV_GENERAL_WIDTH 32
++#define TESLA_CONV_GENERAL_CHANNELS 16
++
++typedef struct {
++    uint64_t weights, src, dst;
++    int32_t iw, ih, ow, oh, ic, oc, kw, kh;
++    int32_t sx, sy, px, py, dx, dy;
++    int32_t x_tiles, oc_tiles;
++} tesla_conv2d_params;
++
++typedef char tesla_check_conv2d_size[sizeof(tesla_conv2d_params) == 88 ? 1 : -1];
++
+ typedef struct {
+     uint64_t src, dst;
+     uint32_t iw, ih, ow, oh, kw, kh, patch, positions;
+diff --git a/ggml/src/ggml-tesla/tesla-kernel-abi.h b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+index 9ceee06..2b09c21 100644
+--- a/ggml/src/ggml-tesla/tesla-kernel-abi.h
++++ b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdint.h>
+ 
+-#define TESLA_ABI_VERSION 28u  /* Centered norms, TANH/RELU, 2-D IM2COL, nearest UPSCALE, direct f16 x f16 GEMM. */
++#define TESLA_ABI_VERSION 29u  /* Direct 2-D convolution. */
+ 
+ typedef struct {
+     uint64_t dense, view;
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-conv2d.cu b/ggml/src/ggml-tesla/tesla-kernels-conv2d.cu
+new file mode 100644
+index 0000000..6d83394
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-kernels-conv2d.cu
+@@ -0,0 +1,174 @@
++#include "tesla-kernels-common.cuh"
++#include "tesla-abi-image.h"
++
++static __device__ __forceinline__ float conv_weight(float w) { return w; }
++static __device__ __forceinline__ float conv_weight(unsigned short w) { return tesla_half_to_float(w); }
++
++// Full 3x3, stride/dilation one, pad one. Gather a rectangle including its
++// halo once per IC panel. Its overlapping 3x3 patches exist only as shared
++// addresses in the MAD loop. RGB assigns half-warps to rows instead of OC.
++template<class Weight, bool RGB>
++static __device__ __forceinline__ void conv3_tile(const tesla_conv2d_params *p) {
++    enum { Width = TESLA_CONV3_WIDTH, Rows = TESLA_CONV3_ROWS,
++           Groups = RGB ? TESLA_CONV3_RGB_GROUPS : TESLA_CONV3_GROUPS,
++           Height = RGB ? Rows * Groups : Rows, Cols = RGB ? 3 : 4,
++           Channels = RGB ? 3 : TESLA_CONV3_CHANNELS, Panel = 4 };
++    __shared__ float patch[Panel * (Height + 2)][Width + 2];
++    __shared__ float weights[Channels][Panel * 9];
++    const int lane = threadIdx.x & 15, group = threadIdx.x >> 4;
++    const int tile_x = (blockIdx.x % p->x_tiles) * Width;
++    const int tile_y = (blockIdx.x / p->x_tiles) * Height;
++    const int oc0 = (blockIdx.y % p->oc_tiles) * Channels;
++    const int batch = blockIdx.y / p->oc_tiles;
++    const int first_row = RGB ? Rows * group : 0;
++    const int first_oc = RGB ? 0 : Cols * group;
++    float acc[Rows][Cols];
++    #pragma unroll
++    for (int r = 0; r < Rows; ++r) {
++        #pragma unroll
++        for (int j = 0; j < Cols; ++j) acc[r][j] = 0.0f;
++    }
++    for (int ic = 0; ic < p->ic; ic += Panel) {
++        // Central words are x-aligned on dense aligned planes. Lane 15
++        // supplies the left neighbor, lane 0 the right, including zero halos.
++        for (int i = group; i < Panel * (Height + 2); i += Groups) {
++            const int y = tile_y + i % (Height + 2) - 1;
++            float center = 0.0f, edge = 0.0f;
++            if ((unsigned)y < (unsigned)p->ih) {
++                const int c = batch * p->ic + ic + i / (Height + 2);
++                const float *row = (const float *)p->src + (c * p->ih + y) * p->iw + tile_x;
++                center = row[lane];
++                if (lane == 15 && tile_x > 0) edge = row[-1];
++                if (lane == 0 && tile_x + Width < p->iw) edge = row[Width];
++            }
++            patch[i][1 + lane] = center;
++            if (lane == 15) patch[i][0] = edge;
++            if (lane == 0) patch[i][Width + 1] = edge;
++        }
++        for (int j = group; j < Channels; j += Groups) {
++            const Weight *w = (const Weight *)p->weights + ((oc0 + j) * p->ic + ic) * 9;
++            // Align each half-warp to its natural 16-element segment even
++            // when a 36-tap panel or the start of a view is misaligned.
++            const int skip = ((unsigned)((uint64_t)w / sizeof(Weight))) & 15;
++            for (int k = lane - skip; k < Panel * 9; k += 16) {
++                if (k >= 0) weights[j][k] = conv_weight(w[k]);
++            }
++        }
++        __syncthreads();
++        #pragma unroll 1
++        for (int c = 0; c < Panel; ++c) {
++            #pragma unroll 1
++            for (int ky = 0; ky < 3; ++ky) {
++                #pragma unroll
++                for (int kx = 0; kx < 3; ++kx) {
++                    float a[Rows];
++                    #pragma unroll
++                    for (int r = 0; r < Rows; ++r)
++                        a[r] = patch[c * (Height + 2) + first_row + ky + r][lane + kx];
++                    #pragma unroll
++                    for (int j = 0; j < Cols; ++j) {
++                        const float w = weights[first_oc + j][c * 9 + ky * 3 + kx];
++                        #pragma unroll
++                        for (int r = 0; r < Rows; ++r) acc[r][j] += a[r] * w;
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++    float *out = (float *)p->dst + (((batch * p->oc + oc0 + first_oc) * p->oh +
++                                     tile_y + first_row) * p->ow + tile_x + lane);
++    #pragma unroll
++    for (int j = 0; j < Cols; ++j) {
++        #pragma unroll
++        for (int r = 0; r < Rows; ++r) out[(j * p->oh + r) * p->ow] = acc[r][j];
++    }
++}
++
++// General rectangular kernels, arbitrary positive strides/dilations and
++// partial tiles. Each half-warp stages a fixed K at neighboring output x.
++template<class Weight>
++static __device__ __forceinline__ void conv_general_tile(const tesla_conv2d_params *p) {
++    enum { Width = TESLA_CONV_GENERAL_WIDTH, Channels = TESLA_CONV_GENERAL_CHANNELS, Panel = 16 };
++    __shared__ float patch[Panel][Width], weights[Channels][Panel];
++    const int lane = threadIdx.x & 15, group = threadIdx.x >> 4;
++    const int x0 = (blockIdx.x % p->x_tiles) * Width;
++    const int oy = blockIdx.x / p->x_tiles;
++    const int oc0 = (blockIdx.y % p->oc_tiles) * Channels;
++    const int batch = blockIdx.y / p->oc_tiles;
++    const int nk = p->ic * p->kh * p->kw;
++    float acc[2][4];
++    #pragma unroll
++    for (int band = 0; band < 2; ++band) {
++        #pragma unroll
++        for (int j = 0; j < 4; ++j) acc[band][j] = 0.0f;
++    }
++    for (int kb = 0; kb < nk; kb += Panel) {
++        for (int i = group; i < Panel; i += 4) {
++            const int k = kb + i;
++            const int cy = k / p->kw;
++            const int y = oy * p->sy - p->py + (cy % p->kh) * p->dy;
++            // The shape bound applies to valid taps only.
++            #pragma unroll
++            for (int band = 0; band < 2; ++band) {
++                const int ox = x0 + band * 16 + lane;
++                float v = 0.0f;
++                if (k < nk && ox < p->ow && (unsigned)y < (unsigned)p->ih) {
++                    const int x = ox * p->sx - p->px + (k % p->kw) * p->dx;
++                    if ((unsigned)x < (unsigned)p->iw) {
++                        const int c = batch * p->ic + cy / p->kh;
++                        v = ((const float *)p->src)[(c * p->ih + y) * p->iw + x];
++                    }
++                }
++                patch[i][band * 16 + lane] = v;
++            }
++        }
++        for (int j = group; j < Channels; j += 4) {
++            float v = 0.0f;
++            if (oc0 + j < p->oc && kb + lane < nk)
++                v = conv_weight(((const Weight *)p->weights)[(oc0 + j) * nk + kb + lane]);
++            weights[j][lane] = v;
++        }
++        __syncthreads();
++        #pragma unroll 4
++        for (int k = 0; k < Panel; ++k) {
++            const float a = patch[k][lane], b = patch[k][16 + lane];
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float w = weights[group * 4 + j][k];
++                acc[0][j] += a * w;
++                acc[1][j] += b * w;
++            }
++        }
++        __syncthreads();
++    }
++    #pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int oc = oc0 + group * 4 + j;
++        #pragma unroll
++        for (int band = 0; band < 2; ++band) {
++            const int x = x0 + band * 16 + lane;
++            if (oc < p->oc && x < p->ow)
++                ((float *)p->dst)[((batch * p->oc + oc) * p->oh + oy) * p->ow + x] = acc[band][j];
++        }
++    }
++}
++
++extern "C" __global__ __launch_bounds__(128) void tesla_conv2d_3x3_f16(tesla_conv2d_params p) {
++    conv3_tile<unsigned short, false>(&p);
++}
++extern "C" __global__ __launch_bounds__(128) void tesla_conv2d_3x3_f32(tesla_conv2d_params p) {
++    conv3_tile<float, false>(&p);
++}
++extern "C" __global__ __launch_bounds__(64) void tesla_conv2d_rgb_f16(tesla_conv2d_params p) {
++    conv3_tile<unsigned short, true>(&p);
++}
++extern "C" __global__ __launch_bounds__(64) void tesla_conv2d_rgb_f32(tesla_conv2d_params p) {
++    conv3_tile<float, true>(&p);
++}
++extern "C" __global__ __launch_bounds__(64) void tesla_conv2d_general_f16(tesla_conv2d_params p) {
++    conv_general_tile<unsigned short>(&p);
++}
++extern "C" __global__ __launch_bounds__(64) void tesla_conv2d_general_f32(tesla_conv2d_params p) {
++    conv_general_tile<float>(&p);
++}
+diff --git a/ggml/src/ggml-tesla/tesla-kernels.cu b/ggml/src/ggml-tesla/tesla-kernels.cu
+index a1f0cb5..70a0133 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels.cu
+@@ -18,6 +18,7 @@
+ #include "tesla-kernels-fattn.cu"
+ #include "tesla-kernels-act.cu"
+ #include "tesla-kernels-image.cu"
++#include "tesla-kernels-conv2d.cu"
+ #include "tesla-kernels-setrows.cu"
+ #include "tesla-kernels-ssmconv.cu"
+ #include "tesla-kernels-concat.cu"
+diff --git a/ggml/src/ggml-tesla/tesla-ops-image.cpp b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+index 58cab0e..dfe0abd 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-image.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+@@ -30,6 +30,55 @@ static unsigned image_grid_x(unsigned width) {
+     return std::min(65535u, 1u + (width - 1) / TESLA_IMAGE_THREADS);
+ }
+ 
++bool tesla_conv2d(const ggml_tensor *op, bool launch) {
++    const ggml_tensor *w = op->src[0], *src = op->src[1];
++    if (!w || !src || op->src[2] || (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32) ||
++        src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
++        !image_layout(w, ggml_type_size(w->type)) || !image_layout(src, 4) || !image_layout(op, 4) ||
++        !ggml_is_contiguous(w) || !ggml_is_contiguous(src) || !ggml_is_contiguous(op)) return false;
++
++    const int32_t *v = op->op_params;
++    if (src->ne[2] != w->ne[2] || op->ne[2] != w->ne[3] || op->ne[3] != src->ne[3] ||
++        !conv_axis(src->ne[0], op->ne[0], w->ne[0], v[0], v[2], v[4]) ||
++        !conv_axis(src->ne[1], op->ne[1], w->ne[1], v[1], v[3], v[5])) return false;
++
++    const bool rgb = op->ne[2] == 3;
++    const int fast_height = TESLA_CONV3_ROWS * (rgb ? TESLA_CONV3_RGB_GROUPS : 1);
++    const bool fast = w->ne[0] == 3 && w->ne[1] == 3 && src->ne[2] % 4 == 0 &&
++                      v[0] == 1 && v[1] == 1 && v[2] == 1 && v[3] == 1 && v[4] == 1 && v[5] == 1 &&
++                      op->ne[0] % TESLA_CONV3_WIDTH == 0 && op->ne[1] % fast_height == 0 &&
++                      (rgb || op->ne[2] % TESLA_CONV3_CHANNELS == 0);
++    const int width = fast ? TESLA_CONV3_WIDTH : TESLA_CONV_GENERAL_WIDTH;
++    const int channels = fast ? (rgb ? 3 : TESLA_CONV3_CHANNELS) : TESLA_CONV_GENERAL_CHANNELS;
++    const int x_tiles = (op->ne[0] + width - 1) / width;
++    const int oc_tiles = (op->ne[2] + channels - 1) / channels;
++    const int64_t gx = x_tiles * (op->ne[1] / (fast ? fast_height : 1));
++    const int64_t gy = oc_tiles * op->ne[3];
++    if (gx > 65535 || gy > 65535) return false;
++
++    static const char *const names[] = {
++        "tesla_conv2d_general_f16", "tesla_conv2d_general_f32",
++        "tesla_conv2d_3x3_f16", "tesla_conv2d_3x3_f32",
++        "tesla_conv2d_rgb_f16", "tesla_conv2d_rgb_f32",
++    };
++    static const bool fits[] = {
++        tesla::kernel_zero_local(names[0]), tesla::kernel_zero_local(names[1]),
++        tesla::kernel_zero_local(names[2]), tesla::kernel_zero_local(names[3]),
++        tesla::kernel_zero_local(names[4]), tesla::kernel_zero_local(names[5]),
++    };
++    const int entry = (fast ? (rgb ? 4 : 2) : 0) + (w->type == GGML_TYPE_F32);
++    if (!fits[entry] || !launch) return fits[entry];
++    if (!w->data || !src->data || !op->data) return false;
++    tesla_conv2d_params p = {};
++    p.weights = (uintptr_t)w->data; p.src = (uintptr_t)src->data; p.dst = (uintptr_t)op->data;
++    p.iw = src->ne[0]; p.ih = src->ne[1]; p.ic = src->ne[2]; p.oc = w->ne[3];
++    p.ow = op->ne[0]; p.oh = op->ne[1]; p.kw = w->ne[0]; p.kh = w->ne[1];
++    p.sx = v[0]; p.sy = v[1]; p.px = v[2]; p.py = v[3]; p.dx = v[4]; p.dy = v[5];
++    p.x_tiles = x_tiles; p.oc_tiles = oc_tiles;
++    const int threads = fast ? 16 * (rgb ? TESLA_CONV3_RGB_GROUPS : TESLA_CONV3_GROUPS) : 64;
++    return tesla::launch(names[entry], gx, gy, threads, &p, sizeof(p));
++}
++
+ bool tesla_im2col(const ggml_tensor *op, bool launch) {
+     const ggml_tensor *w = op->src[0], *image = op->src[1];
+     if (!w || !image || op->src[2] || image->type != GGML_TYPE_F32 ||
