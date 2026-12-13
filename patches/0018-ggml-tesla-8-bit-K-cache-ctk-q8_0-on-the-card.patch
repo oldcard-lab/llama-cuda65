@@ -1,0 +1,1944 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Sun, 13 Dec 2026 15:47:28 -0600
+Subject: [PATCH 18/18] ggml-tesla: 8-bit K cache (-ctk q8_0) on the card
+
+The K cache can now be stored as q8_0 with an f16 V cache: cache writes
+quantize rows exactly as ggml's reference rounding, and flash attention
+(decode and prompt, head sizes 32, 64 and 128) reads q8_0 K. A model that
+fills the 512 MB card gets twice the context (Qwen3-0.6B Q8_0: 1024 tokens
+instead of 512) with perplexity unchanged on the card and about 12% less
+speed. Other quantized cache types are not supported on the card.
+
+Q8_0 weights are kept in the packed layout for the fast kernels when their
+buffer is marked as weights by the first computation, so programs that mark
+the buffer after uploading (whisper.cpp) keep full speed, while KV caches
+and test data stay in standard blocks.
+---
+ ggml/src/ggml-tesla/ggml-tesla.cpp            | 188 +++++++++-
+ ggml/src/ggml-tesla/tesla-abi-setrows.h       |  12 +-
+ ggml/src/ggml-tesla/tesla-fattn-q8-shared.cuh | 197 +++++++++++
+ ggml/src/ggml-tesla/tesla-kernel-abi.h        |   2 +-
+ ggml/src/ggml-tesla/tesla-kernels-fattn.cu    |  77 ++++-
+ ggml/src/ggml-tesla/tesla-kernels-setrows.cu  |  68 ++++
+ ggml/src/ggml-tesla/tesla-ops-fattn.cpp       |  59 +++-
+ ggml/src/ggml-tesla/tesla-ops-setrows.cpp     |  93 +++--
+ ggml/src/ggml-tesla/tesla-q8-cache.cuh        |  85 +++++
+ ggml/src/ggml-tesla/test/test_kvq8.cpp        | 237 +++++++++++++
+ .../src/ggml-tesla/test/test_kvq8_buffers.cpp |  63 ++++
+ ggml/src/ggml-tesla/test/test_q8_layout.cpp   | 320 ++++++++++++++++++
+ tests/test-backend-ops.cpp                    |  10 +
+ 13 files changed, 1331 insertions(+), 80 deletions(-)
+ create mode 100644 ggml/src/ggml-tesla/tesla-fattn-q8-shared.cuh
+ create mode 100644 ggml/src/ggml-tesla/tesla-q8-cache.cuh
+ create mode 100644 ggml/src/ggml-tesla/test/test_kvq8.cpp
+ create mode 100644 ggml/src/ggml-tesla/test/test_kvq8_buffers.cpp
+ create mode 100644 ggml/src/ggml-tesla/test/test_q8_layout.cpp
+
+diff --git a/ggml/src/ggml-tesla/ggml-tesla.cpp b/ggml/src/ggml-tesla/ggml-tesla.cpp
+index 975a50c..b6d543d 100644
+--- a/ggml/src/ggml-tesla/ggml-tesla.cpp
++++ b/ggml/src/ggml-tesla/ggml-tesla.cpp
+@@ -17,6 +17,7 @@ bool tesla_ssmconv_supported(const ggml_tensor * op);
+ bool tesla_ssmconv_compute(const ggml_tensor * op);
+ bool tesla_setrows_supported(const ggml_tensor * op);
+ bool tesla_setrows_compute(const ggml_tensor * op);
++bool tesla_cache_types(ggml_type k, ggml_type v);
+ bool tesla_attn_supported(const ggml_tensor * op);
+ bool tesla_attn_compute(const ggml_tensor * op);
+ bool tesla_float_gemm_supported(const ggml_tensor * op);
+@@ -27,6 +28,7 @@ bool tesla_conv2d_dw(const ggml_tensor * op, bool launch);
+ bool tesla_pool2d(const ggml_tensor * op, bool launch);
+ bool tesla_upscale(const ggml_tensor * op, bool launch);
+ bool tesla_fattn_supported(const ggml_tensor * op);
++void tesla_q8_fattn_init();
+ struct tesla_backend_context;
+ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op);
+ bool tesla_act_supported(const ggml_tensor * op);
+@@ -85,12 +87,29 @@ struct tesla_expanded_span {
+     size_t bytes() const { return pitch*rows; }
+ };
+ 
++// Only owners with canonical writes need conversion. Graph tensor objects can
++// expire before their buffer, so keep allocation geometry rather than pointers.
++struct tesla_q8_span {
++    uint64_t base;
++    size_t size, row;
++    std::unique_ptr<unsigned char[]> original;  // rollback journal during conversion
++};
++
++static bool tesla_q8_packable(const ggml_tensor *root) {
++    return root->ne[0] > 0 && root->ne[0] % 64 == 0 && ggml_is_contiguous(root) &&
++           ((uintptr_t)root->data & 3u) == 0;
++}
++
++enum class q8_layout { undecided, canonical, packed, restoring };
++
+ struct tesla_buffer_context {
+     uint64_t address;
+     size_t size;
+     std::vector<tesla_expanded_span> expanded;
+     int last_clear = -1;
+     tesla_sidecars sidecars;
++    std::atomic<q8_layout> q8{q8_layout::undecided};
++    std::vector<tesla_q8_span> pending{};
+ };
+ 
+ struct tesla_device_context {
+@@ -105,6 +124,7 @@ static ggml_backend_device g_backend_device;
+ static ggml_backend_reg g_backend_reg;
+ static ggml_backend_buffer_type g_buffer_type;
+ static bool g_registered = false;
++static bool g_q8_cache_writer = false;
+ // RMS_NORM/MUL fusion is off by default since p38: on the 9600 GT it made LFM2.5 Q4_K_M generation 7% slower
+ // (the matmuls reading the fused output ran slower; cause not found). GGML_TESLA_FUSE=1 turns it on.
+ static bool g_fuse_norm_mul = false;
+@@ -233,6 +253,8 @@ static bool tesla_initialize() noexcept {
+             return false;
+         }
+ 
++        g_q8_cache_writer = tesla::kernel_zero_local(TESLA_SETROWS_KERNEL_Q8);
++        tesla_q8_fattn_init();
+         g_device.available = true;
+         return true;
+     } catch (...) {
+@@ -423,13 +445,75 @@ static bool tesla_clear_expanded(const tesla_expanded_span &span, uint8_t fill)
+     return tesla_x8_rw(span, 0, span.rows*span.nb*210, nullptr, nullptr, fill);
+ }
+ 
++// Called with the transfer mutex. A driver can fail even after modifying its
++// destination. Keep the original for any range whose restore also fails.
++static bool tesla_q8_restore(tesla_buffer_context &ctx) {
++    bool ok = true;
++    for (auto &s : ctx.pending) {
++        if (!s.original) continue;
++        if (tesla::h2d(s.base, s.original.get(), s.size)) s.original.reset();
++        else ok = false;
++    }
++    ctx.q8.store(ok ? q8_layout::undecided : q8_layout::restoring);
++    return ok;
++}
++
++static bool tesla_q8_pack_pending(tesla_buffer_context &ctx) {
++    // Canonical transfers can alias. Two live independent owners with
++    // incompatible row geometry cannot both be permuted in the same bytes.
++    std::sort(ctx.pending.begin(), ctx.pending.end(), [](const tesla_q8_span &a, const tesla_q8_span &b) {
++        return a.base < b.base;
++    });
++    size_t scratch_size = 0;
++    uint64_t end = 0;
++    for (const auto &s : ctx.pending) {
++        if (s.base < end) return false;
++        end = s.base + s.size;
++        scratch_size = std::max(scratch_size, std::min(s.size, std::max(size_t(1) << 20, s.row)));
++    }
++    std::unique_ptr<unsigned char[]> scratch(new (std::nothrow) unsigned char[scratch_size]);
++    if (!scratch) return false;
++    for (auto &s : ctx.pending) {
++        std::unique_ptr<unsigned char[]> original(new (std::nothrow) unsigned char[s.size]);
++        if (!original || !tesla::d2h(original.get(), s.base, s.size)) {
++            tesla_q8_restore(ctx);
++            return false;
++        }
++        s.original = std::move(original);
++        const size_t chunk = scratch_size / s.row * s.row;
++        for (size_t pos = 0; pos < s.size;) {
++            const size_t bytes = std::min(s.size - pos, chunk);
++            for (size_t i = 0; i < bytes; i += s.row)
++                tesla_repack_row_q8_0(scratch.get() + i, s.original.get() + pos + i, s.row / 34);
++            if (!tesla::h2d(s.base + pos, scratch.get(), bytes)) {
++                tesla_q8_restore(ctx);
++                return false;
++            }
++            pos += bytes;
++        }
++    }
++    return true;
++}
++
+ static enum ggml_status tesla_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor *t) {
+     // Packed kernels load words. Check the actual destination, including caller-placed owners.
+     if (((uintptr_t)t->data & 3u) && tesla_q4k_packed_owner(t)) return GGML_STATUS_FAILED;
+     const bool layout69 = tesla_q4_setting() == tesla_q4_layout::c69;
+-    if ((!tesla_x8_enabled() && !layout69 && !tesla_sidecar_cap()) || t->view_src) return GGML_STATUS_SUCCESS;
++    if (t->view_src) return GGML_STATUS_SUCCESS;
+     auto *ctx = static_cast<tesla_buffer_context *>(buffer->context);
+     std::lock_guard<std::recursive_mutex> guard(g_transfer_mutex);
++    if (ctx->q8.load() == q8_layout::restoring && !tesla_q8_restore(*ctx)) return GGML_STATUS_FAILED;
++    if (!ctx->pending.empty()) {
++        // Allocator reuse retires the old owner, including when its replacement is F16.
++        const uint64_t base = (uintptr_t)t->data;
++        const size_t size = tesla_buffer_alloc_size(buffer->buft, t);
++        ctx->pending.erase(std::remove_if(ctx->pending.begin(), ctx->pending.end(), [&](const tesla_q8_span &s) {
++            if (base == s.base && size == s.size && t->type == GGML_TYPE_Q8_0 && tesla_q8_packable(t) &&
++                s.row == ggml_row_size(t->type, t->ne[0])) return false;
++            return base < s.base + s.size && s.base < base + size;
++        }), ctx->pending.end());
++    }
++    if (!tesla_x8_enabled() && !layout69 && !tesla_sidecar_cap()) return GGML_STATUS_SUCCESS;
+     if (!ctx->sidecars.entries.empty())
+         tesla_invalidate(buffer, (uintptr_t)t->data, tesla_buffer_alloc_size(buffer->buft, t));
+     const bool x8 = tesla_x8_weight(t);
+@@ -463,6 +547,8 @@ static enum ggml_status tesla_buffer_init_tensor(ggml_backend_buffer_t buffer, g
+ }
+ 
+ static void tesla_buffer_reset(ggml_backend_buffer_t buffer) {
++    // Pending Q8 spans describe the bytes, independent of tensor lifetimes.
++    // init_tensor retires them when a different owner takes over that storage.
+     if (!tesla_x8_enabled() && tesla_q4_setting() != tesla_q4_layout::c69 && !tesla_sidecar_cap()) return;
+     std::lock_guard<std::recursive_mutex> guard(g_transfer_mutex);
+     auto *ctx = static_cast<tesla_buffer_context *>(buffer->context);
+@@ -505,17 +591,64 @@ static bool tesla_q5_enabled() {
+     return enabled;
+ }
+ 
+-static const ggml_tensor *tesla_packed_owner(const ggml_tensor *t) {
++// Called under the transfer mutex for uploads, fills and backend copies.
++static bool tesla_q8_before_write(ggml_backend_buffer_t buffer, const ggml_tensor *root, bool upload) {
++    auto &ctx = *static_cast<tesla_buffer_context *>(buffer->context);
++    if (ctx.q8.load() == q8_layout::restoring && !tesla_q8_restore(ctx)) return false;
++    if (ctx.q8.load() != q8_layout::undecided) return true;
++    if (upload && ctx.pending.empty() && ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
++        ctx.q8.store(q8_layout::packed);
++        return true;
++    }
++    if (!tesla_q8_packable(root)) return true;
++    const size_t size = ggml_nbytes(root), row = ggml_row_size(root->type, root->ne[0]);
++    uint64_t base;
++    if (!tesla_buffer_range(buffer, root, 0, size, base) || !size || size % row) return false;
++    for (const auto &s : ctx.pending) {
++        if (s.base == base && s.size == size && s.row == row) return true;
++    }
++    try { ctx.pending.push_back({base, size, row, nullptr}); }
++    catch (...) { return false; }
++    return true;
++}
++
++// Serialize first use with transfers, including the first pre-marked upload
++// (which chooses its layout before writing). Settled buffers perform no I/O.
++static bool tesla_q8_first_use(const ggml_tensor *root, const ggml_tensor *op = nullptr) {
++    if (root->type != GGML_TYPE_Q8_0 || !root->buffer || root->buffer->buft != &g_buffer_type ||
++        !root->buffer->context || (op && !ggml_nelements(op))) return true;
++    auto &ctx = *static_cast<tesla_buffer_context *>(root->buffer->context);
++    std::lock_guard<std::recursive_mutex> guard(g_transfer_mutex);
++    if (ctx.q8.load() == q8_layout::restoring && !tesla_q8_restore(ctx)) return false;
++    if (ctx.q8.load() != q8_layout::undecided) return true;
++    const bool pack = ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++    if (pack && !ctx.pending.empty() && !tesla_q8_pack_pending(ctx)) {
++        tesla_log_failure("ggml-tesla: Q8_0 weight conversion failed", tesla::last_error());
++        return false;
++    }
++    ctx.pending.clear();
++    ctx.q8.store(pack ? q8_layout::packed : q8_layout::canonical);
++    return true;
++}
++
++static const ggml_tensor *tesla_packed_owner(const ggml_tensor *t, bool probe = false) {
+     const ggml_tensor *root = tesla_owner(t);
+     // Unallocated owners in supports_op probes use the prospective TESLA layout.
+     if (root->buffer && root->buffer->buft != &g_buffer_type) return nullptr;
++    if (root->type == GGML_TYPE_Q8_0) {
++        if (!root->buffer || !root->buffer->context) return nullptr;
++        const auto layout = static_cast<tesla_buffer_context *>(root->buffer->context)->q8.load();
++        const bool prospective = probe && (layout == q8_layout::undecided || layout == q8_layout::restoring) &&
++            ggml_backend_buffer_get_usage(root->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
++        return (layout == q8_layout::packed || prospective) && tesla_q8_packable(root) ? root : nullptr;
++    }
+     int multiple = 64;
+     if (root->type == GGML_TYPE_Q4_K) {
+         return tesla_q4k_packed_owner(root) ? root : nullptr;
+     } else if (root->type == GGML_TYPE_Q6_K) {
+         if (!g_pack_q6_k) return nullptr;
+         multiple = 512;  // 210-byte blocks need an even count for word-aligned rows.
+-    } else if (root->type != GGML_TYPE_Q4_0 && root->type != GGML_TYPE_Q8_0 &&
++    } else if (root->type != GGML_TYPE_Q4_0 &&
+                !(root->type == GGML_TYPE_Q5_0 && tesla_q5_enabled())) {
+         return nullptr;
+     }
+@@ -558,6 +691,22 @@ static bool tesla_transfer(ggml_backend_buffer_t buffer, const ggml_tensor *t, s
+     if (!tesla_buffer_range(buffer, t, offset, size, addr)) return false;
+     if (!size) return true;
+     const ggml_tensor *owner = tesla_owner(t);
++    if (owner->type == GGML_TYPE_Q8_0) {
++        auto &ctx = *static_cast<tesla_buffer_context *>(buffer->context);
++        if (output) {
++            // During recovery the journal is authoritative for each damaged
++            // owner. Reads, including state slices, do not require a device write.
++            if (ctx.q8.load() == q8_layout::restoring) {
++                for (const auto &s : ctx.pending) {
++                    if (s.original && addr >= s.base && addr - s.base <= s.size &&
++                        size <= s.size - (addr - s.base)) {
++                        std::memcpy(output, s.original.get() + (addr - s.base), size);
++                        return true;
++                    }
++                }
++            }
++        } else if (!tesla_q8_before_write(buffer, owner, input != nullptr)) return false;
++    }
+     if (tesla_x8_weight(owner)) {
+         uint64_t base;
+         if (!tesla_buffer_range(buffer, owner, 0, ggml_nbytes(owner), base) || addr < base) return false;
+@@ -680,6 +829,12 @@ static bool tesla_buffer_copy_tensor(ggml_backend_buffer_t buffer, const ggml_te
+     uint64_t from, to;
+     if (!tesla_buffer_range(src_buf, src, 0, size, from) || !tesla_buffer_range(buffer, dst, 0, size, to))
+         return false;
++    if (tesla_owner(src)->type == GGML_TYPE_Q8_0) {
++        auto &ctx = *static_cast<tesla_buffer_context *>(src_buf->context);
++        if (ctx.q8.load() == q8_layout::restoring && !tesla_q8_restore(ctx)) return false;
++    }
++    if (size && tesla_owner(dst)->type == GGML_TYPE_Q8_0 && !tesla_q8_before_write(buffer, tesla_owner(dst), true))
++        return false;
+     const ggml_tensor *a = tesla_packed_owner(src), *b = tesla_packed_owner(dst);
+     // ggml_backend_tensor_copy stages get -> set when representations differ or overlap.
+     if (a || b) {
+@@ -707,6 +862,9 @@ static void tesla_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+         if (tesla_x8_enabled() || tesla_q4_setting() == tesla_q4_layout::c69) g_tesla_io_failed = true;
+         return;
+     }
++    // A uniform fill is invariant under the Q8 byte permutation.
++    context->pending.clear();
++    if (context->q8.load() == q8_layout::restoring) context->q8.store(q8_layout::undecided);
+     if (tesla_x8_enabled() || tesla_q4_setting() == tesla_q4_layout::c69) {
+         context->last_clear = value;
+         for (const auto &span : context->expanded) {
+@@ -882,7 +1040,8 @@ static bool tesla_operand_layouts_ok(const ggml_tensor *op, bool dispatch = fals
+         case GGML_OP_TRANSPOSE: case GGML_OP_PERMUTE: return true;
+         default: break;
+     }
+-    if (tesla_packed_owner(op) || tesla_x8_weight(tesla_owner(op))) return false;
++    if (dispatch && !tesla_q8_first_use(tesla_owner(op), op)) return false;
++    if (tesla_packed_owner(op, !dispatch) || tesla_x8_weight(tesla_owner(op))) return false;
+     for (int i = 0; i < GGML_MAX_SRC; ++i) {
+         const ggml_tensor *t = op->src[i];
+         if (!t) continue;
+@@ -893,13 +1052,15 @@ static bool tesla_operand_layouts_ok(const ggml_tensor *op, bool dispatch = fals
+                 !tesla_x8_matrix_view(t, owner)) return false;
+             continue;
+         }
+-        if (!tesla_packed_owner(t)) continue;
++        if (dispatch && !(i == 0 && op->op == GGML_OP_IM2COL) && !tesla_q8_first_use(owner, op)) return false;
++        const auto *packed = tesla_packed_owner(t, !dispatch);
++        if (!packed) continue;
+         // Packed weights are read in place only through whole-row views. A view that cuts across packed rows
+         // would need a temporary canonical copy at compute time, which can run out of memory on a 511 MiB card
+         // and fail the whole graph; decline it so the scheduler keeps that op on the CPU (review 3, Grok).
+         if (i == 0 && (op->op == GGML_OP_GET_ROWS || op->op == GGML_OP_MUL_MAT) &&
+             op->src[i]->type == tesla_owner(op->src[i])->type &&
+-            tesla_whole_row_view(op->src[i], tesla_packed_owner(op->src[i]))) continue;
++            tesla_whole_row_view(t, packed)) continue;
+         return false;
+     }
+     return true;
+@@ -1641,6 +1802,7 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+                     const ggml_tensor * mul = graph->nodes[i + 1];
+                     if (tesla_operand_layouts_ok(mul) && tesla_norm_mul_supported(node, mul) &&
+                         tesla_operands_on_device(mul)) {  // the fused MUL skips its own loop pass (review r110)
++                        if (!tesla_operand_layouts_ok(mul, true)) { failed = true; break; }
+                         tesla_graph_write(mul);
+                         if (!tesla_norm_mul_compute(node, mul)) {
+                             tesla_log_failure("ggml-tesla: fused RMS_NORM/MUL failed", tesla::last_error());
+@@ -1700,7 +1862,8 @@ static enum ggml_status tesla_compute_nodes(tesla_backend_context &ctx, struct g
+                 // The elementwise path first (tested, faster for the layouts it takes); the strided copy (SubQ s6)
+                 // covers reshaped CPY and arbitrary views, e.g. LFM2's conv-state store into the RS cache.
+                 if (ggml_nelements(node) == 0) break;  // no-op, see supports_op
+-                if (tesla_act_supported(node) ? !tesla_act_compute(node) : !tesla_cpystrided_compute(node)) {
++                if (node->type == GGML_TYPE_Q8_0 ? !tesla_setrows_compute(node) :
++                    tesla_act_supported(node) ? !tesla_act_compute(node) : !tesla_cpystrided_compute(node)) {
+                     tesla_log_failure("ggml-tesla: copy failed", tesla::last_error());
+                     failed = true;
+                 }
+@@ -1967,6 +2130,7 @@ static bool tesla_supports_op_impl(const struct ggml_tensor * op) {
+             // A zero-element copy is a no-op (llama.cpp's build_rs copies n_rs - n_seqs "extra" states, which is
+             // zero rows for one sequence; declining it aborted LFM2 with its state on the GPU).
+             if (ggml_nelements(op) == 0) return true;
++            if (op->type == GGML_TYPE_Q8_0) return tesla_setrows_supported(op);
+             return tesla_act_supported(op) || tesla_cpystrided_supported(op);
+         case GGML_OP_SET_ROWS:
+             return tesla_setrows_supported(op);
+@@ -2036,8 +2200,12 @@ static ggml_backend_dev_t tesla_reg_get_device(ggml_backend_reg_t reg, size_t in
+     return &g_backend_device;
+ }
+ 
++static void * tesla_reg_proc(ggml_backend_reg_t, const char * name) {
++    return std::strcmp(name, "ggml_backend_tesla_cache_types") == 0 ? (void *)tesla_cache_types : nullptr;
++}
++
+ static const struct ggml_backend_reg_i g_tesla_reg_iface = {
+-    tesla_reg_get_name, tesla_reg_get_device_count, tesla_reg_get_device, nullptr,
++    tesla_reg_get_name, tesla_reg_get_device_count, tesla_reg_get_device, tesla_reg_proc,
+ };
+ 
+ } // namespace
+@@ -2076,7 +2244,8 @@ tesla::weight_input::~weight_input() {
+ 
+ bool tesla::weight_input::prepare(const ggml_tensor *t) {
+     if (!tesla_is_device_tensor(t) || !t->data) return false;
+-    if (tesla_x8_weight(tesla_owner(t))) return false;
++    const ggml_tensor *owner = tesla_owner(t);
++    if (tesla_x8_weight(owner) || !tesla_q8_first_use(owner)) return false;
+     address = (uintptr_t)t->data;
+     nb1 = t->nb[1]; nb2 = t->nb[2]; nb3 = t->nb[3];
+     const ggml_tensor *root = tesla_packed_owner(t);
+@@ -2137,3 +2306,4 @@ GGML_BACKEND_DL_IMPL(ggml_backend_tesla_reg)
+ 
+ // Outside the anonymous namespace: tesla-ops-fattn.cpp reads it.
+ bool tesla_x8_resident() { return g_x8_resident.load(std::memory_order_relaxed); }
++bool tesla_q8_cache_writer_available() { return g_q8_cache_writer; }
+diff --git a/ggml/src/ggml-tesla/tesla-abi-setrows.h b/ggml/src/ggml-tesla/tesla-abi-setrows.h
+index c722fc8..ba29890 100644
+--- a/ggml/src/ggml-tesla/tesla-abi-setrows.h
++++ b/ggml/src/ggml-tesla/tesla-abi-setrows.h
+@@ -6,8 +6,8 @@
+ /* SET_ROWS: dst row (idx[i01,i11,i12], i02, i03) = src0 row (i01, i02, i03),
+  * with i11 = i02 % ne11 and i12 = i03 % ne12.
+  *
+- * src0 is F32. dst is F32 or F16. src1 is I32 or I64.
+- * nb01..nb03, nb10..nb12 and nb1..nb3 are byte strides; nb0 is the element size.
++ * src0 is F32. dst is F32, F16 or canonical Q8_0. src1 is I32 or I64.
++ * nb01..nb03, nb10..nb12 and nb1..nb3 are byte strides. Q8_0 uses 34 bytes per 32 values.
+  * Indices are data: the kernel checks them against ne1 before writing.
+  */
+ #define TESLA_SETROWS_IDX_I32 0
+@@ -15,24 +15,26 @@
+ 
+ #define TESLA_SETROWS_KERNEL_F32 "tesla_set_rows_f32"
+ #define TESLA_SETROWS_KERNEL_F16 "tesla_set_rows_f16"
++#define TESLA_SETROWS_KERNEL_Q8  "tesla_set_rows_q8_0"
++#define TESLA_Q8_STORE_THREADS 128u
+ 
+ typedef struct {
+     uint64_t src0;        /* F32 source rows */
+     uint64_t src1;        /* I32 or I64 row indices */
+-    uint64_t dst;         /* destination cache/view, F32 or F16 */
++    uint64_t dst;         /* destination cache/view */
+ 
+     int64_t  nb01, nb02, nb03;
+     int64_t  nb10, nb11, nb12;
+     int64_t  nb1, nb2, nb3;
+ 
+     int32_t  ne00, ne01, ne02, ne03;
+-    int32_t  ne11, ne12;   /* index broadcast dims */
++    union { int32_t ne11; uint32_t copy_ne0; }; /* index broadcast or Q8 CPY destination width */
++    union { int32_t ne12; uint32_t copy_ne2; }; /* index broadcast or Q8 CPY destination planes */
+     int32_t  ne1;          /* destination rows; upper bound for an index */
+     int32_t  idx_type;     /* TESLA_SETROWS_IDX_* */
+     uint32_t total;        /* ne00 * ne01 * ne02 * ne03, one thread per element */
+ } tesla_setrows_params;
+ 
+-/* 3*8 + 9*8 + 9*4 = 132, padded to 136 bytes. */
+ typedef char tesla_check_setrows_params_size[(sizeof(tesla_setrows_params) == 136) ? 1 : -1];
+ 
+ #endif /* TESLA_ABI_SETROWS_H */
+diff --git a/ggml/src/ggml-tesla/tesla-fattn-q8-shared.cuh b/ggml/src/ggml-tesla/tesla-fattn-q8-shared.cuh
+new file mode 100644
+index 0000000..6988809
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-fattn-q8-shared.cuh
+@@ -0,0 +1,197 @@
++// Wide q8 K-cache attention on sm_11. Keep the shared V accumulators in
++// these helpers: even a constant-false alternative in the register-based
++// templates changes how nvcc 6.5 lowers their private out[] arrays.
++
++static __device__ __forceinline__ void fa_prompt128_q8_shared(const tesla_fattn_params &p, float *shared_out) {
++    const int d = 128, rows = TESLA_FA_ROWS_128;
++    const int width = 64;
++    __shared__ tesla_fa_slice s;
++    __shared__ float tile[16 * (width + 1)], q[rows*d];
++    __shared__ volatile float work[rows*16];
++    __shared__ int live[rows];
++    int lane = threadIdx.x & 15;
++    int r = threadIdx.x >> 4;
++    unsigned iq = blockIdx.x * rows + r;
++    volatile float *w = work + r * 16;
++    if (!threadIdx.x) fa_slice(p, d, s);
++    __syncthreads();
++    #pragma unroll
++    for (int col = 0; col < d; col += 16) {
++        q[r*d + col + lane] = iq < p.nq ?
++            fa_read_q(p.q + (s.q + iq * p.qs.row + (col + lane) * 4u)) * p.scale : 0.0f;
++    }
++    __syncthreads();
++
++    float row_max = -INFINITY, sum = 0.0f;
++    // nvcc 6.5 retains the outer V-panel loop for q8/d=128. Keep that
++    // accumulator in shared memory, with adjacent lanes in adjacent banks.
++    #pragma unroll
++    for (int c = 0; c < d/16; ++c) {
++        shared_out[r*d + c*16 + lane] = 0.0f;
++    }
++
++    for (unsigned first = 0; first < p.nk; first += 16) {
++        unsigned key = first + lane;
++        float bias = -INFINITY;
++        if (iq < p.nq && key < p.nk) {
++            bias = p.mask ? fa_bias(p.mask + (s.mask + iq * p.ms.row + key * 2u)) : 0.0f;
++        }
++        if (p.mask) {
++            float any = fa_reduce16(w, lane, bias != -INFINITY ? 1.0f : 0.0f, 1);
++            if (!lane) live[r] = any != 0.0f;
++            __syncthreads();
++            int any_row = 0;
++            #pragma unroll
++            for (int i = 0; i < rows; ++i) any_row |= live[i];
++            if (!any_row) {
++                __syncthreads();  // all warps consumed live[] before its reuse
++                continue;
++            }
++        }
++
++        float dot = 0.0f;
++        #pragma unroll
++        for (int col = 0; col < d; col += width) {
++            for (int j = r; j < 16; j += rows) {
++                if (first + j >= p.nk) continue;
++                uint64_t base = p.k + (s.k + (first + j)*p.ks.row);
++                #pragma unroll
++                for (int c = 0; c < width; c += 32) {
++                    float lo, hi;
++                    fa_q8_pair(base + ((col + c)/32)*34, lane, lo, hi);
++                    tile[j*(width + 1) + c + 2*lane] = lo;
++                    tile[j*(width + 1) + c + 2*lane + 1] = hi;
++                }
++            }
++            __syncthreads();
++            if (bias != -INFINITY) {
++                #pragma unroll 8
++                for (int i = 0; i < width; ++i) dot += q[r*d + col + i] * tile[lane*(width + 1) + i];
++            }
++            __syncthreads();
++        }
++        float score = bias == -INFINITY ? -INFINITY : dot + bias;
++        float next = fmaxf(row_max, fa_reduce16(w, lane, score, 1));
++        float keep = next == row_max ? 1.0f : expf(row_max - next);
++        float weight = score == -INFINITY ? 0.0f : expf(score - next);
++        sum = sum * keep + fa_reduce16(w, lane, weight, 0);
++        row_max = next;
++        w[lane] = weight;
++
++        #pragma unroll
++        for (int col = 0; col < d; col += width) {
++            fa_stage<width>(tile, p.v + s.v, p.vs.row, first, p.nk, col, rows);
++            __syncthreads();
++            #pragma unroll
++            for (int c = 0; c < width/16; ++c) {
++                shared_out[r*d + col + c*16 + lane] *= keep;
++            }
++            #pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                float a = w[j];
++                if (a != 0.0f) {
++                    #pragma unroll
++                    for (int c = 0; c < width/16; ++c) {
++                        shared_out[r*d + col + c*16 + lane] += a * tile[j*(width + 1) + c*16 + lane];
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    if (iq < p.nq) {
++        float inv = sum == 0.0f ? 0.0f : 1.0f / sum;
++        #pragma unroll
++        for (int c = 0; c < d/16; ++c) {
++            float value = shared_out[r*d + c*16 + lane];
++            fa_write(p.dst + (s.dst + (iq * p.heads * d + c*16 + lane) * 4u), value * inv);
++        }
++    }
++}
++
++template <int d>
++static __device__ __forceinline__ void fa_decode_q8_shared(const tesla_fattn_params &p, float *q, float *partial) {
++    __shared__ tesla_fa_slice s;
++    __shared__ volatile float scratch[TESLA_FA_DECODE_THREADS];
++    __shared__ volatile unsigned exchange[TESLA_FA_DECODE_THREADS];
++    __shared__ float maxima[8], sums[8];
++    int lane = threadIdx.x & 15;
++    int group = threadIdx.x >> 4;
++    unsigned iq = blockIdx.x;
++    volatile float *w = scratch + group * 16;
++    if (!threadIdx.x) fa_slice(p, d, s);
++    __syncthreads();
++    if (threadIdx.x < d) q[threadIdx.x] =
++        p.scale * fa_read_q(p.q + (s.q + iq * p.qs.row + threadIdx.x * 4u));
++    __syncthreads();
++
++    // For the two larger q8 widths, accumulate directly in the half-warp's
++    // final partial row. No other lane writes this pair before the merge.
++    #pragma unroll
++    for (int c = 0; c < d/16; ++c) {
++        partial[group*d + (c/2)*32 + 2*lane + c%2] = 0.0f;
++    }
++    float row_max = -INFINITY, sum = 0.0f;
++    for (unsigned key = group; key < p.nk; key += 8) {
++        float bias = 0.0f;
++        if (p.mask) {
++            if (!lane) w[0] = fa_bias(p.mask + (s.mask + iq * p.ms.row + key * 2u));
++            bias = w[0];
++            if (bias == -INFINITY) continue;
++        }
++        float dot = 0.0f;
++        #pragma unroll
++        for (int c = 0; c < d/32; ++c) {
++            float lo, hi;
++            fa_q8_pair(p.k + (s.k + key*p.ks.row + c*34u), lane, lo, hi);
++            dot += q[c*32 + 2*lane]     * lo;
++            dot += q[c*32 + 2*lane + 1] * hi;
++        }
++        float score = fa_reduce16(w, lane, dot, 0) + bias;
++        if (!lane) {
++            float keep = 1.0f, add = 1.0f;
++            if (score > row_max) {
++                keep = expf(row_max - score);
++                row_max = score;
++            } else {
++                add = score == -INFINITY ? 0.0f : expf(score - row_max);
++            }
++            w[0] = keep;
++            w[1] = add;
++            sum = sum * keep + add;
++        }
++        float keep = w[0], add = w[1];
++        const unsigned *v = (const unsigned *)(p.v + (s.v + key * p.vs.row));
++        #pragma unroll
++        for (int c = 0; c < d/32; ++c) {
++            unsigned pair = fa_decode_pair(v + c*16, lane, exchange + group*16);
++            float *dst = partial + group*d + c*32 + 2*lane;
++            dst[0] = dst[0] * keep + add * tesla_half_to_float((unsigned short)pair);
++            dst[1] = dst[1] * keep + add * tesla_half_to_float((unsigned short)(pair >> 16));
++        }
++    }
++    if (!lane) {
++        maxima[group] = row_max;
++        sums[group] = sum;
++    }
++    __syncthreads();
++    // Convert each nonempty partial to the common maximum once per block.
++    if (!threadIdx.x) {
++        float top = -INFINITY;
++        for (int g = 0; g < 8; ++g) top = fmaxf(top, maxima[g]);
++        float total = 0.0f;
++        for (int g = 0; g < 8; ++g) {
++            float factor = sums[g] == 0.0f ? 0.0f : expf(maxima[g] - top);
++            maxima[g] = factor;
++            total += sums[g] * factor;
++        }
++        sums[0] = total == 0.0f ? 0.0f : 1.0f / total;
++    }
++    __syncthreads();
++    if (threadIdx.x < d) {
++        float value = 0.0f;
++        #pragma unroll
++        for (int g = 0; g < 8; ++g) value += maxima[g] * partial[g*d + threadIdx.x];
++        fa_write(p.dst + (s.dst + (iq * p.heads * d + threadIdx.x) * 4u), value * sums[0]);
++    }
++}
+diff --git a/ggml/src/ggml-tesla/tesla-kernel-abi.h b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+index 0f06baf..5194bac 100644
+--- a/ggml/src/ggml-tesla/tesla-kernel-abi.h
++++ b/ggml/src/ggml-tesla/tesla-kernel-abi.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdint.h>
+ 
+-#define TESLA_ABI_VERSION 34u  /* Channel broadcast, narrow binary indexing and tiled F32 IM2COL. */
++#define TESLA_ABI_VERSION 35u  /* Canonical Q8_0 cache writes and attention. */
+ 
+ typedef struct {
+     uint64_t dense, view;
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+index 3a2d687..725e359 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+@@ -1,5 +1,6 @@
+ #include "tesla-kernels-common.cuh"
+ #include "tesla-abi-fattn.h"
++#include "tesla-q8-cache.cuh"
+ 
+ #include <math.h>
+ 
+@@ -166,7 +167,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void tesla_fa_pack_q(tesla_fa_pa
+     ((float *)p.dense)[(h*p.rows + row)*64 + c] = fa_read_q(p.q + offset)*p.scale;
+ }
+ 
+-template <int d, int rows>
++template <int d, int rows, bool q8>
+ static __device__ __forceinline__ void fa_prompt(const tesla_fattn_params &p) {
+     const int width = d < 64 ? d : 64;
+     __shared__ tesla_fa_slice s;
+@@ -213,7 +214,21 @@ static __device__ __forceinline__ void fa_prompt(const tesla_fattn_params &p) {
+         float dot = 0.0f;
+         #pragma unroll
+         for (int col = 0; col < d; col += width) {
+-            fa_stage<width>(tile, p.k + s.k, p.ks.row, first, p.nk, col, rows);
++            if (q8) {
++                for (int j = r; j < 16; j += rows) {
++                    if (first + j >= p.nk) continue;
++                    uint64_t base = p.k + (s.k + (first + j)*p.ks.row);
++                    #pragma unroll
++                    for (int c = 0; c < width; c += 32) {
++                        float lo, hi;
++                        fa_q8_pair(base + ((col + c)/32)*34, lane, lo, hi);
++                        tile[j*(width + 1) + c + 2*lane] = lo;
++                        tile[j*(width + 1) + c + 2*lane + 1] = hi;
++                    }
++                }
++            } else {
++                fa_stage<width>(tile, p.k + s.k, p.ks.row, first, p.nk, col, rows);
++            }
+             __syncthreads();
+             if (bias != -INFINITY) {
+                 #pragma unroll 8
+@@ -258,23 +273,23 @@ static __device__ __forceinline__ void fa_prompt(const tesla_fattn_params &p) {
+ }
+ 
+ extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_prompt32(tesla_fattn_params p) {
+-    fa_prompt<32, TESLA_FA_ROWS_32>(p);
++    fa_prompt<32, TESLA_FA_ROWS_32, false>(p);
+ }
+ 
+ // #75: 3 CTAs/SM capped this kernel at 21 registers and spilled 8 B to (uncached) local memory, but its 6,916 B of
+ // shared memory only lets 2 CTAs fit per SM anyway. 2 CTAs: 23 registers, 0 B local, same occupancy.
+ extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_prompt64(tesla_fattn_params p) {
+-    fa_prompt<64, TESLA_FA_ROWS_64>(p);
++    fa_prompt<64, TESLA_FA_ROWS_64, false>(p);
+ }
+ 
+ // c103 (#75): 16 query rows per CTA (256 threads, 1 CTA = 8 warps per SM). Each staged K/V tile serves twice as many
+ // rows; K/V staging measured 37% of this kernel's time (c102 ablation). Per-row arithmetic is unchanged.
+ extern "C" __global__ __launch_bounds__(256, 1) void tesla_fa_prompt64_r16(tesla_fattn_params p) {
+-    fa_prompt<64, 16>(p);
++    fa_prompt<64, 16, false>(p);
+ }
+ 
+ extern "C" __global__ __launch_bounds__(64, 3) void tesla_fa_prompt128(tesla_fattn_params p) {
+-    fa_prompt<128, TESLA_FA_ROWS_128>(p);
++    fa_prompt<128, TESLA_FA_ROWS_128, false>(p);
+ }
+ 
+ // Cache rows normally start on a 64 B boundary. For an offset view, read
+@@ -293,7 +308,7 @@ static __device__ __forceinline__ unsigned fa_decode_pair(const unsigned *src, i
+ // pairs; only lane zero reads the mask or evaluates the two scaling factors.
+ // p76: d is a template parameter so the d/32 loops unroll and out[] stays in registers (decode128 kept it in
+ // local memory: 20 local accesses per key, ~2.2 us per key per launch on Qwen3-0.6B).
+-template <int d>
++template <int d, bool q8>
+ static __device__ __forceinline__ void fa_decode(const tesla_fattn_params &p, float *q, float *partial) {
+     __shared__ tesla_fa_slice s;
+     __shared__ volatile float scratch[TESLA_FA_DECODE_THREADS];
+@@ -320,13 +335,20 @@ static __device__ __forceinline__ void fa_decode(const tesla_fattn_params &p, fl
+             bias = w[0];
+             if (bias == -INFINITY) continue;
+         }
+-        const unsigned *k = (const unsigned *)(p.k + (s.k + key * p.ks.row));
+         float dot = 0.0f;
+         #pragma unroll
+         for (int c = 0; c < d/32; ++c) {
+-            unsigned pair = fa_decode_pair(k + c*16, lane, exchange + group*16);
+-            dot += q[c*32 + 2*lane]     * tesla_half_to_float((unsigned short)pair);
+-            dot += q[c*32 + 2*lane + 1] * tesla_half_to_float((unsigned short)(pair >> 16));
++            float lo, hi;
++            if (q8) {
++                fa_q8_pair(p.k + (s.k + key*p.ks.row + c*34u), lane, lo, hi);
++            } else {
++                const unsigned *k = (const unsigned *)(p.k + (s.k + key * p.ks.row));
++                unsigned pair = fa_decode_pair(k + c*16, lane, exchange + group*16);
++                lo = tesla_half_to_float((unsigned short)pair);
++                hi = tesla_half_to_float((unsigned short)(pair >> 16));
++            }
++            dot += q[c*32 + 2*lane]     * lo;
++            dot += q[c*32 + 2*lane + 1] * hi;
+         }
+         float score = fa_reduce16(w, lane, dot, 0) + bias;
+         if (!lane) {
+@@ -383,17 +405,44 @@ static __device__ __forceinline__ void fa_decode(const tesla_fattn_params &p, fl
+ 
+ extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode32(tesla_fattn_params p) {
+     __shared__ float q[32], partial[8*32];
+-    fa_decode<32>(p, q, partial);
++    fa_decode<32, false>(p, q, partial);
+ }
+ 
+ extern "C" __global__ __launch_bounds__(128, 3) void tesla_fa_decode64(tesla_fattn_params p) {
+     __shared__ float q[64], partial[8*64];
+-    fa_decode<64>(p, q, partial);
++    fa_decode<64, false>(p, q, partial);
+ }
+ 
+ extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode128(tesla_fattn_params p) {
+     __shared__ float q[128], partial[8*128];
+-    fa_decode<128>(p, q, partial);
++    fa_decode<128, false>(p, q, partial);
++}
++
++#include "tesla-fattn-q8-shared.cuh"
++
++// One resident CTA suffices for these fallbacks. Leave register headroom
++// for dequantization on sm_11; shared arrays have only compile-time extents.
++extern "C" __global__ __launch_bounds__(128, 1) void tesla_fa_decode32_q8(tesla_fattn_params p) {
++    __shared__ float q[32], partial[8*32];
++    fa_decode<32, true>(p, q, partial);
++}
++extern "C" __global__ __launch_bounds__(128, 1) void tesla_fa_decode64_q8(tesla_fattn_params p) {
++    __shared__ float q[64], partial[8*64];
++    fa_decode_q8_shared<64>(p, q, partial);
++}
++extern "C" __global__ __launch_bounds__(128, 1) void tesla_fa_decode128_q8(tesla_fattn_params p) {
++    __shared__ float q[128], partial[8*128];
++    fa_decode_q8_shared<128>(p, q, partial);
++}
++extern "C" __global__ __launch_bounds__(128, 1) void tesla_fa_prompt32_q8(tesla_fattn_params p) {
++    fa_prompt<32, TESLA_FA_ROWS_32, true>(p);
++}
++extern "C" __global__ __launch_bounds__(128, 1) void tesla_fa_prompt64_q8(tesla_fattn_params p) {
++    fa_prompt<64, TESLA_FA_ROWS_64, true>(p);
++}
++extern "C" __global__ __launch_bounds__(64, 1) void tesla_fa_prompt128_q8(tesla_fattn_params p) {
++    __shared__ float out[TESLA_FA_ROWS_128 * 128];
++    fa_prompt128_q8_shared(p, out);
+ }
+ 
+ // Single-batch GQA is the common decode layout. One head division covers
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-setrows.cu b/ggml/src/ggml-tesla/tesla-kernels-setrows.cu
+index 56045b4..60ed991 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-setrows.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-setrows.cu
+@@ -1,5 +1,7 @@
+ #include "tesla-kernels-common.cuh"
+ #include "tesla-abi-setrows.h"
++#include "tesla-q8-cache.cuh"
++#include "tesla-f32-to-f16.cuh"
+ 
+ /* sm_11 has 64-bit device pointers but we keep every byte offset in 32 bits.
+  * The host verifies that each tensor span and each stride fits in uint32_t. */
+@@ -143,3 +145,69 @@ extern "C" __global__ void tesla_set_rows_f16(tesla_setrows_params p) {
+     *((unsigned short *) ((char *) (tesla_setrows_addr_t) p.dst + dst_off)) =
+         tesla_setrows_f32_to_f16(v);
+ }
++
++// Keep the launch parameter in parameter space on nvcc 6.5. In particular,
++// the two union fields are read at fixed offsets before calling this helper.
++static __device__ __forceinline__ bool tesla_q8_addresses(
++        unsigned tid, unsigned ne00, unsigned ne01, unsigned ne02,
++        unsigned nb01, unsigned nb02, unsigned nb03,
++        uint64_t src1, int idx_type, unsigned nb10, unsigned nb11, unsigned nb12,
++        unsigned ne11_or_copy_ne0, unsigned ne12_or_copy_ne2,
++        int ne1, unsigned nb1, unsigned nb2, unsigned nb3, unsigned &src, unsigned &dst) {
++    unsigned row = tid / ne00;
++    const unsigned col = tid % ne00;
++    const unsigned i1 = row % ne01;
++    row /= ne01;
++    const unsigned i2 = row % ne02, i3 = row / ne02;
++    if (src1) {
++        const long long idx = tesla_setrows_index(src1, idx_type, nb10, nb11, nb12,
++                                                  ne11_or_copy_ne0, ne12_or_copy_ne2, i1, i2, i3);
++        if (idx < 0 || idx >= ne1) return false;
++        dst = (unsigned)idx*nb1 + i2*nb2 + i3*nb3 + 34*(col/32);
++    } else {
++        unsigned r = tid / ne11_or_copy_ne0;
++        const unsigned j1 = r % (unsigned)ne1;
++        r /= (unsigned)ne1;
++        dst = 34*((tid % ne11_or_copy_ne0)/32) + j1*nb1 +
++              (r % ne12_or_copy_ne2)*nb2 + (r / ne12_or_copy_ne2)*nb3;
++    }
++    src = i1*nb01 + i2*nb02 + i3*nb03 + 4*col;
++    return true;
++}
++
++// One warp writes one canonical block. Each warp either participates in
++// full or returns in full. Volatile shared exchanges use sm_11 warp lockstep.
++extern "C" __global__ __launch_bounds__(TESLA_Q8_STORE_THREADS, 1) void tesla_set_rows_q8_0(tesla_setrows_params p) {
++    const unsigned block = blockIdx.x + blockIdx.y * gridDim.x;
++    if (block > (p.total - 1) / TESLA_Q8_STORE_THREADS) return;
++    const unsigned tid = block * TESLA_Q8_STORE_THREADS + threadIdx.x;
++    if (tid >= p.total) return;
++    unsigned src, dst;
++    if (!tesla_q8_addresses(tid, p.ne00, p.ne01, p.ne02, p.nb01, p.nb02, p.nb03,
++                            p.src1, p.idx_type, p.nb10, p.nb11, p.nb12, p.ne11, p.ne12,
++                            p.ne1, p.nb1, p.nb2, p.nb3, src, dst)) return;
++    unsigned char *out = (unsigned char *)p.dst + dst;
++    const unsigned bits = *(const unsigned *)((const char *)p.src0 + src);
++    const unsigned lane = threadIdx.x & 31;
++    __shared__ volatile unsigned work[TESLA_Q8_STORE_THREADS];
++    volatile unsigned *w = work + (threadIdx.x & ~31u);
++    w[lane] = bits & 0x7fffffffu;
++    #pragma unroll
++    for (unsigned step = 16; step; step >>= 1) {
++        if (lane < step) {
++            unsigned a = w[lane], b = w[lane + step];
++            w[lane] = a > b ? a : b;
++        }
++    }
++    if (w[0] > 0x7f800000u) {
++        // A NaN makes the CPU's ordered MAX fold sensitive to lane order.
++        w[lane] = bits & 0x7fffffffu;
++        if (!lane) w[0] = tesla_q8_ordered_amax(w);
++    }
++    if (!lane) {
++        const unsigned d = tesla_q8_scale_bits(w[0]);
++        *(unsigned short *)out = tesla_act_f32_to_f16(__int_as_float((int)d));
++        w[0] = tesla_q8_inverse_bits(d);
++    }
++    ((signed char *)out)[2 + lane] = tesla_q8_code(bits, __int_as_float((int)w[0]));
++}
+diff --git a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+index 08afcab..52c5561 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+@@ -13,6 +13,28 @@
+ 
+ bool tesla_x8_resident();
+ 
++struct q8_fa_variant {
++    const char *decode, *prompt;
++    bool decode_ok, prompt_ok;
++};
++static q8_fa_variant q8_fa[] = {
++    {"tesla_fa_decode32_q8",  "tesla_fa_prompt32_q8",  false, false},
++    {"tesla_fa_decode64_q8",  "tesla_fa_prompt64_q8",  false, false},
++    {"tesla_fa_decode128_q8", "tesla_fa_prompt128_q8", false, false},
++};
++
++// Only called during module initialization, never on a scheduler probe thread.
++void tesla_q8_fattn_init() {
++    for (auto &v : q8_fa) {
++        v.decode_ok = tesla::kernel_zero_local(v.decode);
++        v.prompt_ok = tesla::kernel_zero_local(v.prompt);
++    }
++}
++
++static const q8_fa_variant &fa_q8_variant(int64_t d) {
++    return q8_fa[d == 32 ? 0 : d == 64 ? 1 : 2];
++}
++
+ static bool fa_enabled() {
+     static const bool enabled = [] {
+         const char * value = std::getenv("GGML_TESLA_FA");
+@@ -23,36 +45,30 @@ static bool fa_enabled() {
+ 
+ // Bound the final byte, including views with holes. A singleton stride is
+ // never used and is encoded as zero, even if it exceeds UINT32_MAX.
+-static bool fa_tensor(const ggml_tensor * t, ggml_type type, unsigned bytes) {
++static bool fa_tensor(const ggml_tensor * t, ggml_type type, unsigned bytes, unsigned block = 1) {
+     if (!t || t->type != type || t->nb[0] != bytes) return false;
++    if (t->ne[0] % block) return false;
+     uint64_t last = bytes - 1;
+     for (int i = 0; i < 4; ++i) {
+         if (t->ne[i] <= 0 || t->ne[i] > std::numeric_limits<int32_t>::max()) return false;
+-        uint64_t count = t->ne[i] - 1;
++        uint64_t count = t->ne[i] / (i == 0 ? block : 1) - 1;
+         if (count && t->nb[i] > (UINT32_MAX - last) / count) return false;
+         last += count * t->nb[i];
+     }
+     return true;
+ }
+ 
+-static bool fa_pairs_aligned(const ggml_tensor * t) {
+-    // During graph reservation a view may only have an offset, no data yet.
+-    uintptr_t offset = 0;
+-    while (!t->data && t->view_src) {
+-        offset += t->view_offs;
+-        t = t->view_src;
+-    }
+-    return (reinterpret_cast<uintptr_t>(t->data) + offset) % 4 == 0;
+-}
+-
+-static bool fa_kv(const ggml_tensor * t, const ggml_tensor * q) {
+-    if (!fa_tensor(t, GGML_TYPE_F16, 2) || !fa_pairs_aligned(t)) return false;
++static bool fa_kv(const ggml_tensor * t, const ggml_tensor * q, bool allow_q8 = false) {
++    const bool q8 = allow_q8 && t && t->type == GGML_TYPE_Q8_0;
++    const unsigned align = q8 ? 2 : 4;
++    if (!fa_tensor(t, q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16, q8 ? 34 : 2, q8 ? 32 : 1) ||
++        tesla::tensor_address(t) % align) return false;
+     // A reserved cache view already identifies its storage owner. Keep
+     // -nkvo on the CPU even if the scheduler expands the GPU's Q producer.
+     const ggml_tensor * owner = t->view_src ? t->view_src : t;
+     if (owner->buffer && ggml_backend_buffer_is_host(owner->buffer)) return false;
+     for (int i = 1; i < 4; ++i) {
+-        if (t->ne[i] > 1 && t->nb[i] % 4) return false;
++        if (t->ne[i] > 1 && t->nb[i] % align) return false;
+     }
+     return t->ne[0] == q->ne[0] && q->ne[2] % t->ne[2] == 0 && q->ne[3] % t->ne[3] == 0;
+ }
+@@ -84,7 +100,11 @@ bool tesla_fattn_supported(const ggml_tensor * op) {
+     if (!fa_tensor(q, GGML_TYPE_F32, 4)) return false;
+     const int64_t d = q->ne[0];
+     if (!(d == 64 || d == 128 || (d == 32 && d32_enabled))) return false;
+-    if (!fa_kv(k, q) || !fa_kv(v, q) || k->ne[1] != v->ne[1]) return false;
++    if (!fa_kv(k, q, true) || !fa_kv(v, q) || k->ne[1] != v->ne[1]) return false;
++    if (k->type == GGML_TYPE_Q8_0) {
++        const auto &variant = fa_q8_variant(d);
++        if (!(q->ne[1] <= TESLA_FA_DECODE_MAX ? variant.decode_ok : variant.prompt_ok)) return false;
++    }
+     if (!fa_tensor(op, GGML_TYPE_F32, 4) || !ggml_is_contiguous(op) ||
+         op->ne[0] != q->ne[0] || op->ne[1] != q->ne[2] ||
+         op->ne[2] != q->ne[1] || op->ne[3] != q->ne[3]) return false;
+@@ -361,6 +381,13 @@ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op) {
+         p.mask_batches = uint32_t(m->ne[3]);
+     }
+     std::memcpy(&p.scale, op->op_params, sizeof(p.scale));
++    if (k->type == GGML_TYPE_Q8_0) {
++        const unsigned rows = fa_query_tile(q, false);
++        const bool decode = rows == 1;
++        const auto &variant = fa_q8_variant(q->ne[0]);
++        return tesla::launch(decode ? variant.decode : variant.prompt, (p.nq + rows - 1) / rows, unsigned(q->ne[2] * q->ne[3]),
++                             decode ? TESLA_FA_DECODE_THREADS : rows * 16, &p, sizeof(p));
++    }
+     const unsigned rows = fa_query_tile(q);
+     const bool decode = rows == 1;
+     const unsigned planes = unsigned(q->ne[2] * q->ne[3]);
+diff --git a/ggml/src/ggml-tesla/tesla-ops-setrows.cpp b/ggml/src/ggml-tesla/tesla-ops-setrows.cpp
+index 54fe07c..145ea4b 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-setrows.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-setrows.cpp
+@@ -9,6 +9,15 @@
+ #include <cstring>
+ #include <limits>
+ 
++bool tesla_q8_cache_writer_available();
++
++// SET_ROWS has no K/V role. The allocator supplies both roles before it
++// commits either tensor to a buffer.
++bool tesla_cache_types(ggml_type k, ggml_type v) {
++    if (k == GGML_TYPE_Q8_0) return v == GGML_TYPE_F16 && tesla_q8_cache_writer_available();
++    return (k == GGML_TYPE_F16 || k == GGML_TYPE_F32) && (v == GGML_TYPE_F16 || v == GGML_TYPE_F32);
++}
++
+ static bool tesla_setrows_dims_ok(const ggml_tensor * t) {
+     if (t == nullptr) {
+         return false;
+@@ -28,9 +37,10 @@ static bool tesla_setrows_dims_ok(const ggml_tensor * t) {
+  * 32 bits, so the whole span must fit. */
+ static bool tesla_setrows_span_ok(const ggml_tensor * t) {
+     const uint64_t limit = (uint64_t) std::numeric_limits<uint32_t>::max();
+-    uint64_t span = 0;
++    const uint64_t block = ggml_blck_size(t->type);
++    uint64_t span = ggml_type_size(t->type) - 1;
+     for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+-        const uint64_t count  = (uint64_t) t->ne[d] - 1u;
++        const uint64_t count  = (uint64_t) t->ne[d] / (d == 0 ? block : 1) - 1u;
+         const uint64_t stride = (uint64_t) t->nb[d];
+         if (stride != 0 && count > (limit - span) / stride) {
+             return false;
+@@ -44,7 +54,7 @@ static bool tesla_setrows_aligned(const ggml_tensor * t, size_t align) {
+     if (align == 0) {
+         return false;
+     }
+-    if (t->data != nullptr && (reinterpret_cast<uintptr_t>(t->data) % align) != 0) {
++    if (tesla::tensor_address(t) % align != 0) {
+         return false;
+     }
+     for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+@@ -55,17 +65,40 @@ static bool tesla_setrows_aligned(const ggml_tensor * t, size_t align) {
+     return true;
+ }
+ 
+-static bool tesla_setrows_grid(uint32_t total, unsigned & gx, unsigned & gy) {
++// Called after validating positive extents. Zero denotes a count too large
++// for the device's flat index, even for a view whose strides overlap.
++static uint32_t tesla_setrows_count(const ggml_tensor *t) {
++    uint32_t count = 1;
++    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++        const uint32_t n = (uint32_t)t->ne[d];
++        if (count > UINT32_MAX / n) return 0;
++        count *= n;
++    }
++    return count;
++}
++
++static bool tesla_setrows_grid(uint32_t total, unsigned threads, unsigned & gx, unsigned & gy) {
+     if (total == 0) {
+         return false;
+     }
+-    const uint32_t blocks = 1u + (total - 1u) / 256u;
++    const uint32_t blocks = 1u + (total - 1u) / threads;
+     gx = (unsigned) std::min<uint32_t>(blocks, 65535u);
+     gy = 1u + (blocks - 1u) / gx;
+     return gx >= 1u && gy >= 1u && gy <= 65535u;
+ }
+ 
+ bool tesla_setrows_supported(const ggml_tensor * op) {
++    if (op && op->type == GGML_TYPE_Q8_0 && !tesla_q8_cache_writer_available()) return false;
++    if (op && op->op == GGML_OP_CPY && op->type == GGML_TYPE_Q8_0) {
++        // K-shift reshapes [head_dim, heads, cells] into the full cache rows.
++        const ggml_tensor *src = op->src[0];
++        if (!tesla_setrows_dims_ok(src) || !tesla_setrows_dims_ok(op)) return false;
++        const uint32_t count = tesla_setrows_count(src);
++        return count && count == tesla_setrows_count(op) &&
++               src->type == GGML_TYPE_F32 && src->nb[0] == 4 && op->nb[0] == 34 && op->ne[0] % 32 == 0 &&
++               tesla_setrows_span_ok(src) && tesla_setrows_span_ok(op) &&
++               tesla_setrows_aligned(src, 4) && tesla_setrows_aligned(op, 2);
++    }
+     if (op == nullptr || op->op != GGML_OP_SET_ROWS) {
+         return false;
+     }
+@@ -77,7 +110,7 @@ bool tesla_setrows_supported(const ggml_tensor * op) {
+         return false;
+     }
+     if (src0->type != GGML_TYPE_F32 ||
+-        (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16) ||
++        (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_Q8_0) ||
+         (src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64)) {
+         return false;
+     }
+@@ -95,7 +128,7 @@ bool tesla_setrows_supported(const ggml_tensor * op) {
+     const int64_t ne02 = src0->ne[2];
+     const int64_t ne03 = src0->ne[3];
+ 
+-    if (op->ne[0] != ne00 || op->ne[2] != ne02 || op->ne[3] != ne03) {
++    if (ne00 % ggml_blck_size(op->type) || op->ne[0] != ne00 || op->ne[2] != ne02 || op->ne[3] != ne03) {
+         return false;
+     }
+     if (src1->ne[0] != ne01 || src1->ne[3] != 1) {
+@@ -111,14 +144,7 @@ bool tesla_setrows_supported(const ggml_tensor * op) {
+         return false;
+     }
+ 
+-    uint64_t total = 1;
+-    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+-        const uint64_t dim = (uint64_t) src0->ne[d];
+-        if (total > (uint64_t) std::numeric_limits<uint32_t>::max() / dim) {
+-            return false;
+-        }
+-        total *= dim;
+-    }
++    const uint32_t total = tesla_setrows_count(src0);
+     if (total == 0) {
+         return false;
+     }
+@@ -128,7 +154,7 @@ bool tesla_setrows_supported(const ggml_tensor * op) {
+     }
+ 
+     const size_t idx_size = ggml_type_size(src1->type);
+-    const size_t dst_size = ggml_type_size(op->type);
++    const size_t dst_size = op->type == GGML_TYPE_Q8_0 ? sizeof(uint16_t) : ggml_type_size(op->type);
+ 
+     /* CC 1.1 only accesses aligned words correctly: F32 needs 4 bytes, F16
+      * stores need 2, I64 indices need 8. */
+@@ -140,7 +166,7 @@ bool tesla_setrows_supported(const ggml_tensor * op) {
+ 
+     unsigned gx = 0;
+     unsigned gy = 0;
+-    return tesla_setrows_grid((uint32_t) total, gx, gy);
++    return tesla_setrows_grid((uint32_t) total, op->type == GGML_TYPE_Q8_0 ? TESLA_Q8_STORE_THREADS : 256u, gx, gy);
+ }
+ 
+ bool tesla_setrows_compute(const ggml_tensor * op) {
+@@ -151,7 +177,8 @@ bool tesla_setrows_compute(const ggml_tensor * op) {
+     const ggml_tensor * src0 = op->src[0];
+     const ggml_tensor * src1 = op->src[1];
+ 
+-    if (src0->data == nullptr || src1->data == nullptr || op->data == nullptr) {
++    const bool indexed = op->op == GGML_OP_SET_ROWS;
++    if (src0->data == nullptr || (indexed && src1->data == nullptr) || op->data == nullptr) {
+         return false;
+     }
+ 
+@@ -159,17 +186,12 @@ bool tesla_setrows_compute(const ggml_tensor * op) {
+     std::memset(&p, 0, sizeof(p));
+ 
+     p.src0 = (uint64_t) (uintptr_t) src0->data;
+-    p.src1 = (uint64_t) (uintptr_t) src1->data;
+     p.dst  = (uint64_t) (uintptr_t) op->data;
+ 
+     p.nb01 = (int64_t) src0->nb[1];
+     p.nb02 = (int64_t) src0->nb[2];
+     p.nb03 = (int64_t) src0->nb[3];
+ 
+-    p.nb10 = (int64_t) src1->nb[0];
+-    p.nb11 = (int64_t) src1->nb[1];
+-    p.nb12 = (int64_t) src1->nb[2];
+-
+     p.nb1 = (int64_t) op->nb[1];
+     p.nb2 = (int64_t) op->nb[2];
+     p.nb3 = (int64_t) op->nb[3];
+@@ -179,27 +201,28 @@ bool tesla_setrows_compute(const ggml_tensor * op) {
+     p.ne02 = (int32_t) src0->ne[2];
+     p.ne03 = (int32_t) src0->ne[3];
+ 
+-    p.ne11 = (int32_t) src1->ne[1];
+-    p.ne12 = (int32_t) src1->ne[2];
+     p.ne1  = (int32_t) op->ne[1];
+-
+-    p.idx_type = src1->type == GGML_TYPE_I64 ? TESLA_SETROWS_IDX_I64 : TESLA_SETROWS_IDX_I32;
+-
+-    uint64_t total = 1;
+-    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+-        total *= (uint64_t) src0->ne[d];
++    if (indexed) {
++        p.src1 = (uintptr_t)src1->data;
++        p.nb10 = src1->nb[0]; p.nb11 = src1->nb[1]; p.nb12 = src1->nb[2];
++        p.ne11 = (int32_t)src1->ne[1]; p.ne12 = (int32_t)src1->ne[2];
++        p.idx_type = src1->type == GGML_TYPE_I64 ? TESLA_SETROWS_IDX_I64 : TESLA_SETROWS_IDX_I32;
++    } else {
++        p.copy_ne0 = (uint32_t)op->ne[0]; p.copy_ne2 = (uint32_t)op->ne[2];
+     }
+-    p.total = (uint32_t) total;
+ 
+-    const char * kernel = op->type == GGML_TYPE_F16
++    p.total = (uint32_t)ggml_nelements(src0); // bounded by the support check
++
++    const char * kernel = op->type == GGML_TYPE_Q8_0 ? TESLA_SETROWS_KERNEL_Q8 : op->type == GGML_TYPE_F16
+         ? TESLA_SETROWS_KERNEL_F16
+         : TESLA_SETROWS_KERNEL_F32;
+ 
+     unsigned gx = 0;
+     unsigned gy = 0;
+-    if (!tesla_setrows_grid(p.total, gx, gy)) {
++    const unsigned threads = op->type == GGML_TYPE_Q8_0 ? TESLA_Q8_STORE_THREADS : 256u;
++    if (!tesla_setrows_grid(p.total, threads, gx, gy)) {
+         return false;
+     }
+ 
+-    return tesla::launch(kernel, gx, gy, 256u, &p, sizeof(p));
++    return tesla::launch(kernel, gx, gy, threads, &p, sizeof(p));
+ }
+diff --git a/ggml/src/ggml-tesla/tesla-q8-cache.cuh b/ggml/src/ggml-tesla/tesla-q8-cache.cuh
+new file mode 100644
+index 0000000..bd84f65
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-q8-cache.cuh
+@@ -0,0 +1,85 @@
++#ifndef TESLA_Q8_CACHE_CUH
++#define TESLA_Q8_CACHE_CUH
++
++#include <stdint.h>
++#include <math.h>
++
++// Only blocks containing NaN need this ordered fold. With an unordered
++// comparison the reference MAX selects the new lane, including a final NaN.
++static __device__ __forceinline__ unsigned tesla_q8_ordered_amax(const volatile unsigned *mag) {
++    unsigned a = 0;
++    for (int i = 0; i < 32; ++i) {
++        unsigned b = mag[i];
++        if (a > 0x7f800000u || b > a) a = b;
++    }
++    return a;
++}
++
++// The two scalar divisions in quantize_row_q8_0_ref must be correctly rounded.
++// sm_11 has only approximate f32 division. Work on positive IEEE significands
++// once per block of 32 values, including when d rounds to a subnormal.
++static __device__ __forceinline__ uint32_t tesla_q8_scale_bits(uint32_t amax) {
++    if (amax >= 0x7f800000u) return amax == 0x7f800000u ? amax : 0x7fc00000u;
++    unsigned e = amax >> 23;
++    unsigned m = amax & 0x7fffffu;
++    if (e) m |= 0x800000u;
++    else e = 1;
++    unsigned shift = m >= (127u << 17) ? 6 : 7;
++    if (shift >= e) shift = e - 1;
++    return ((e - shift - 1) << 23) + (((m << shift) + 63) / 127);
++}
++
++static __device__ __forceinline__ uint32_t tesla_q8_inverse_bits(uint32_t d) {
++    // A final NaN scale produces zero codes in the pinned scalar build.
++    if (!d || d >= 0x7f800000u) return 0;
++    int e = d >> 23;
++    unsigned m = d & 0x7fffffu;
++    if (e) m |= 0x800000u;
++    else {
++        e = 1;
++        while (m < 0x800000u) { m <<= 1; --e; }
++    }
++    unsigned q = 0x800000u;
++    int inverse_e = 254 - e;
++    if (m != 0x800000u) {
++        // q = round(2^47 / m). The remainder fits in 25 bits at every step.
++        unsigned rem = 0x800000u;
++        q = 0;
++        for (int bit = 0; bit < 24; ++bit) {
++            rem *= 2;
++            q *= 2;
++            if (rem >= m) { rem -= m; ++q; }
++        }
++        if (2 * rem > m || (2 * rem == m && (q & 1))) ++q;
++        --inverse_e;
++    }
++    return inverse_e >= 255 ? 0x7f800000u : ((unsigned)(inverse_e - 1) << 23) + q;
++}
++
++static __device__ __forceinline__ signed char tesla_q8_code(uint32_t bits, float inverse) {
++    const unsigned mag = bits & 0x7fffffffu;
++    // A flushed subnormal input can still produce a nonzero integer with a
++    // very large reciprocal. Rescale by exact powers of two in that case.
++    float x = mag < 0x800000u ? (float)mag : __int_as_float((int)mag);
++    if (mag < 0x800000u) {
++        if (inverse < 1.0f) return 0;
++        inverse = (inverse * __int_as_float(0x00800000)) * __int_as_float(0x34000000);
++    }
++    float product = __fmul_rn(x, inverse);
++    // The pinned x86 conversion stores a zero low byte for NaN and overflow.
++    // Below 2^31 even the largest rounded f32 magnitude still fits in int.
++    if (!(product < 2147483648.0f)) return 0;
++    int code = (int)roundf(product);
++    return (signed char)((bits >> 31) ? -code : code);
++}
++
++// Canonical block bases need only two-byte alignment. Each half-warp lane
++// reads one adjacent pair; no load crosses the end of the block.
++static __device__ __forceinline__ void fa_q8_pair(uint64_t block, int lane, float &lo, float &hi) {
++    const unsigned short *p = (const unsigned short *)block;
++    const float scale = tesla_half_to_float(p[0]);
++    const unsigned pair = p[1 + lane];
++    lo = scale * (float)(signed char)pair;
++    hi = scale * (float)(signed char)(pair >> 8);
++}
++#endif
+diff --git a/ggml/src/ggml-tesla/test/test_kvq8.cpp b/ggml/src/ggml-tesla/test/test_kvq8.cpp
+new file mode 100644
+index 0000000..8db4b13
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_kvq8.cpp
+@@ -0,0 +1,237 @@
++// Host regression. Link tesla-ops-{setrows,fattn,attn}.cpp and ggml-base.
++// Use the production lane address and arithmetic helpers with scalar host
++// intrinsics; record launches without executing CUDA or emulating a warp.
++#include "ggml.h"
++#include "../tesla-driver.h"
++#include "../tesla-abi-fattn.h"
++#include <algorithm>
++#include <array>
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <random>
++#include <string>
++#include <vector>
++
++#ifdef NDEBUG
++#error Assertions must be enabled
++#endif
++
++static uint32_t bits(float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; }
++static float __int_as_float(int u) { float x; std::memcpy(&x, &u, 4); return x; }
++static float __fmul_rn(float x, float y) { return x*y; }
++static float tesla_half_to_float(unsigned short h) { return ggml_fp16_to_fp32(h); }
++#define __device__
++#define __global__
++#define __forceinline__ inline
++#define __launch_bounds__(a,b)
++#define __shared__ static
++#define TESLA_KERNELS_COMMON_CUH
++static struct { unsigned x,y; } blockIdx, gridDim, threadIdx;
++#include "../tesla-kernels-setrows.cu"
++
++struct tesla_backend_context {};
++bool tesla_cache_types(ggml_type, ggml_type);
++bool tesla_setrows_supported(const ggml_tensor *);
++bool tesla_setrows_compute(const ggml_tensor *);
++bool tesla_fattn_supported(const ggml_tensor *);
++bool tesla_fattn_compute(tesla_backend_context &, const ggml_tensor *);
++void tesla_q8_fattn_init();
++static bool writer_ok = true;
++static std::string missing, kernel;
++static unsigned grid_x, grid_y, threads;
++static tesla_setrows_params scatter;
++bool tesla_q8_cache_writer_available() { return writer_ok; }
++bool tesla_x8_resident() { return false; }
++bool tesla::kernel_zero_local(const char *s, int) { return missing != s; }
++bool tesla::launch(const char *s, unsigned x, unsigned y, unsigned t, const void *p, size_t n, unsigned) {
++    kernel = s; grid_x = x; grid_y = y; threads = t;
++    if (kernel == TESLA_SETROWS_KERNEL_Q8) {
++        assert(n == sizeof(scatter));
++        std::memcpy(&scatter, p, n);
++    }
++    return true;
++}
++bool tesla_fattn_reserve_and_launch(tesla_backend_context &, const tesla_fattn_params &, unsigned) { return false; }
++bool tesla_fattn_launch_split(tesla_backend_context &, tesla_fa_decode_params &, unsigned, unsigned, const char *) { return false; }
++
++static unsigned blocks_checked;
++static void check_block(const float *x) {
++    const auto *q8 = ggml_get_type_traits(GGML_TYPE_Q8_0);
++    alignas(4) uint8_t storage[36], ref[34];
++    uint8_t *got = storage + 2; // odd halfword address
++    uint32_t maximum = 0;
++    for (int i = 0; i < 32; ++i) maximum = std::max(maximum, bits(x[i]) & 0x7fffffffu);
++    const uint32_t d = tesla_q8_scale_bits(maximum);
++    const float cpu_d = __int_as_float(maximum)/127.0f;
++    assert(d == bits(cpu_d));
++    const float inverse = cpu_d ? 1.0f/cpu_d : 0.0f;
++    assert(tesla_q8_inverse_bits(d) == bits(inverse));
++    assert(std::isfinite(inverse)); // ref's float-to-int conversion must be defined
++    const uint16_t half = tesla_act_f32_to_f16(__int_as_float(d));
++    std::memcpy(got, &half, 2);
++    for (int i = 0; i < 32; ++i) got[2+i] = (uint8_t)tesla_q8_code(bits(x[i]), inverse);
++    q8->from_float_ref(x, ref, 32);
++    assert(std::memcmp(ref, got, 34) == 0);
++    float decoded[32];
++    q8->to_float(ref, decoded, 32);
++    for (int lane = 0; lane < 16; ++lane) {
++        float lo, hi;
++        fa_q8_pair((uintptr_t)got, lane, lo, hi);
++        assert(bits(lo) == bits(decoded[2*lane]) && bits(hi) == bits(decoded[2*lane+1]));
++    }
++    ++blocks_checked;
++}
++
++static void arithmetic() {
++    float x[32] = {};
++    x[0] = -0.0f;
++    check_block(x);
++    // Positive/negative exact half ties and their immediate float neighbors.
++    x[0] = 127.0f;
++    for (int n = -126; n <= 126; ++n) {
++        x[1] = n + 0.5f;
++        x[2] = std::nextafter(x[1], -INFINITY);
++        x[3] = std::nextafter(x[1], INFINITY);
++        check_block(x);
++    }
++    std::mt19937 rng(144);
++    for (int n = 0; n < 50000; ++n) {
++        const int exponent = int(rng()%249) - 120;
++        for (float &v : x) v = std::ldexp(float(int(rng()%65535) - 32767)/32768, exponent);
++        check_block(x);
++    }
++    // Tiny nonzero inputs with finite reciprocal, f32-subnormal d and
++    // f16-subnormal d, including values on either side of a half scale tie.
++    for (float a : {4.0e-37f, 8.0e-37f, 1.0e-36f, 127.0f*std::ldexp(1.0f,-25),
++                    127.0f*std::ldexp(3.0f,-25), 127.f*65504.f}) {
++        for (int j = 0; j < 32; ++j) x[j] = a*(j-15)/32;
++        x[0] = a; x[1] = std::numeric_limits<float>::min()/2;
++        check_block(x);
++    }
++}
++
++static void exceptional_blocks() {
++    const float nan = __int_as_float(0x7fc01234);
++    const float largest = std::numeric_limits<float>::max();
++    std::array<float, 32> trailing = {};
++    trailing.back() = -nan;
++    const std::array<float, 32> cases[] = {
++        {nan, 127}, {largest, INFINITY}, trailing, {-INFINITY, nan, 127, -0.5f},
++        {largest, -1000, nan, 1}, {nan, 64, nan, -2}, {nan}, {-INFINITY},
++        {std::ldexp(1.0f, -125), 0},
++    };
++    for (const auto &x : cases) {
++        unsigned mag[32];
++        for (int i = 0; i < 32; ++i) mag[i] = bits(x[i]) & 0x7fffffffu;
++        unsigned a = *std::max_element(mag, mag + 32);
++        if (a > 0x7f800000u) a = tesla_q8_ordered_amax(mag);
++        const unsigned d = tesla_q8_scale_bits(a);
++        const uint16_t half = tesla_act_f32_to_f16(__int_as_float(d));
++        const float inverse = __int_as_float(tesla_q8_inverse_bits(d));
++        alignas(4) uint8_t got[34], ref[34];
++        std::memcpy(got, &half, 2);
++        for (int i = 0; i < 32; ++i) got[2+i] = (uint8_t)tesla_q8_code(bits(x[i]), inverse);
++        ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(x.data(), ref, 32);
++        assert(std::memcmp(got, ref, 34) == 0);
++    }
++}
++
++static bool scatter_addresses(unsigned tid, unsigned &src, unsigned &dst) {
++    const tesla_setrows_params &p = scatter;
++    return tesla_q8_addresses(tid, p.ne00, p.ne01, p.ne02, p.nb01, p.nb02, p.nb03,
++                              p.src1, p.idx_type, p.nb10, p.nb11, p.nb12, p.ne11, p.ne12,
++                              p.ne1, p.nb1, p.nb2, p.nb3, src, dst);
++}
++
++static void scatter_views(ggml_context *ctx, ggml_type index_type) {
++    auto values = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 64, 3, 4, 2);
++    auto cache  = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, 64, 5, 4, 2);
++    auto index  = ggml_new_tensor_3d(ctx, index_type, 3, 2, 1);
++    auto op = ggml_set_rows(ctx, cache, values, index);
++    values->nb[1] += 8; values->nb[2] = 3*values->nb[1]+4; values->nb[3] = 4*values->nb[2]+12;
++    op->nb[1] += 2; op->nb[2] = 5*op->nb[1]+4; op->nb[3] = 4*op->nb[2]+2;
++    int64_t ids64[] = {4, 0, -1, 2, INT64_C(0x100000001), 3};
++    int32_t ids32[] = {4, 0, -1, 2, 5, 3};
++    index->data = index_type == GGML_TYPE_I64 ? (void *)ids64 : (void *)ids32;
++    assert(tesla_setrows_compute(op) && kernel == TESLA_SETROWS_KERNEL_Q8);
++    assert(grid_x == 12 && grid_y == 1 && threads == TESLA_Q8_STORE_THREADS);
++    unsigned tid = 0;
++    for (int b = 0; b < 2; ++b) for (int h = 0; h < 4; ++h) for (int r = 0; r < 3; ++r) {
++        int64_t id = index_type == GGML_TYPE_I64 ? ids64[r + 3*(h%2)] : ids32[r + 3*(h%2)];
++        for (int c = 0; c < 64; ++c, ++tid) {
++            unsigned src, dst;
++            bool ok = scatter_addresses(tid, src, dst);
++            assert(ok == (id >= 0 && id < 5));
++            if (!ok) continue;
++            assert(src == b*values->nb[3] + h*values->nb[2] + r*values->nb[1] + c*4);
++            assert(dst == b*op->nb[3] + h*op->nb[2] + id*op->nb[1] + (c/32)*34);
++        }
++    }
++    op->data = nullptr; op->view_offs = 1;
++    assert(!tesla_setrows_supported(op));
++    op->view_offs = 2;
++    assert(tesla_setrows_supported(op));
++}
++
++static void copy_and_placement(ggml_context *ctx) {
++    auto a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 4, 7);
++    auto k = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 7);
++    auto op = ggml_cpy(ctx, a, k);
++    assert(tesla_setrows_compute(op) && !scatter.src1);
++    for (unsigned i = 0; i < scatter.total; ++i) {
++        unsigned src, dst;
++        assert(scatter_addresses(i, src, dst) && src == i*4 && dst == (i/32)*34);
++    }
++    auto idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 7);
++    auto values = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 7);
++    auto q4 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 256, 7);
++    assert(!tesla_setrows_supported(ggml_set_rows(ctx, q4, values, idx)));
++    assert(tesla_cache_types(GGML_TYPE_F16, GGML_TYPE_F16));
++    assert(tesla_cache_types(GGML_TYPE_Q8_0, GGML_TYPE_F16));
++    for (auto kt : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0})
++        assert(!tesla_cache_types(kt, GGML_TYPE_Q8_0));
++    assert(!tesla_cache_types(GGML_TYPE_Q4_0, GGML_TYPE_F16));
++    writer_ok = false;
++    assert(!tesla_cache_types(GGML_TYPE_Q8_0, GGML_TYPE_F16) && !tesla_setrows_supported(op));
++    writer_ok = true;
++}
++
++static void attention(ggml_context *ctx) {
++    tesla_backend_context backend;
++    tesla_q8_fattn_init();
++    for (int d : {32,64,128}) for (int nq : {1,4,5,17}) {
++        auto q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, nq, 4, 2);
++        auto k = ggml_new_tensor_4d(ctx, GGML_TYPE_Q8_0, d, 19, 2, 2);
++        auto v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, d, 19, 1, 2);
++        auto mask = nq == 1 ? nullptr : ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 19, nq, 2, 1);
++        auto op = ggml_flash_attn_ext(ctx, q, k, v, mask, 0.125f, 0, 0);
++        assert(tesla_fattn_compute(backend, op));
++        const bool decode = nq <= 4;
++        assert(kernel == std::string(decode ? "tesla_fa_decode" : "tesla_fa_prompt") + std::to_string(d) + "_q8");
++        int tile = decode ? 1 : (d == 128 ? 4 : 8);
++        assert(grid_x == unsigned((nq+tile-1)/tile) && grid_y == 8 && threads == (decode ? 128u : 16u*tile));
++        missing = kernel;
++        tesla_q8_fattn_init();
++        assert(!tesla_fattn_supported(op));
++        missing.clear(); tesla_q8_fattn_init();
++        k->nb[1]++; assert(!tesla_fattn_supported(op)); k->nb[1]--;
++        k->type = GGML_TYPE_Q4_0; assert(!tesla_fattn_supported(op)); k->type = GGML_TYPE_Q8_0;
++        v->type = GGML_TYPE_Q8_0; assert(!tesla_fattn_supported(op));
++    }
++}
++
++int main() {
++    arithmetic();
++    exceptional_blocks();
++    ggml_context *ctx = ggml_init({4u << 20, nullptr, false});
++    assert(ctx);
++    scatter_views(ctx, GGML_TYPE_I32); scatter_views(ctx, GGML_TYPE_I64);
++    copy_and_placement(ctx); attention(ctx);
++    ggml_free(ctx);
++    std::printf("PASS: %u canonical blocks, dequant pairs, 9 exceptional cases, I32/I64 scatter, reshaped CPY, cache placement and 12 FA launches\n",
++                blocks_checked);
++    return 0;
++}
+diff --git a/ggml/src/ggml-tesla/test/test_kvq8_buffers.cpp b/ggml/src/ggml-tesla/test/test_kvq8_buffers.cpp
+new file mode 100644
+index 0000000..4449e22
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_kvq8_buffers.cpp
+@@ -0,0 +1,63 @@
++// Link the TESLA backend and ggml-base. Checks physical bytes via the
++// backend driver's readback, independently of ggml's logical tensor read.
++#include "ggml-tesla.h"
++#include "ggml-alloc.h"
++#include "../tesla-driver.h"
++#include "../tesla-repack.h"
++#include <array>
++#include <cassert>
++#include <cstdio>
++
++#ifdef NDEBUG
++#error Assertions must be enabled
++#endif
++
++int main() {
++    auto reg = ggml_backend_tesla_reg();
++    auto dev = ggml_backend_reg_dev_get(reg, 0);
++    assert(dev);
++    using cache_types = bool (*)(ggml_type, ggml_type);
++    auto accepts = reinterpret_cast<cache_types>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_tesla_cache_types"));
++    assert(accepts && accepts(GGML_TYPE_Q8_0, GGML_TYPE_F16));
++    assert(!accepts(GGML_TYPE_Q4_0, GGML_TYPE_F16) && !accepts(GGML_TYPE_F16, GGML_TYPE_Q8_0));
++    auto buft = ggml_backend_dev_buffer_type(dev);
++    auto ctx = ggml_init({1u<<16, nullptr, true});
++    auto wctx = ggml_init({1u<<16, nullptr, true});
++    auto cache = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 128, 5);
++    auto weights = ggml_dup_tensor(wctx, cache);
++    auto values = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
++    auto idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 2);
++    auto store = ggml_set_rows(ctx, cache, values, idx);
++    auto k = ggml_view_3d(ctx, cache, 64, 5, 2, cache->nb[1], 68, 0);
++    auto v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, 64, 5, 2);
++    auto q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 1, 4);
++    auto fa = ggml_flash_attn_ext(ctx, q, k, v, nullptr, .125f, 0, 0);
++    auto buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
++    auto wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, buft);
++    assert(buf && wbuf);
++    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    assert(ggml_backend_dev_supports_op(dev, store) && ggml_backend_dev_supports_op(dev, fa));
++
++    std::array<unsigned char, 34*4*5> raw, packed, actual;
++    for (size_t i = 0; i < raw.size(); ++i) raw[i] = (unsigned char)(7*i + 19);
++    for (size_t row = 0; row < 5; ++row)
++        tesla_repack_row_q8_0(packed.data()+136*row, raw.data()+136*row, 4);
++    assert(raw != packed);
++    ggml_backend_tensor_set(cache, raw.data(), 0, raw.size());
++    assert(tesla::d2h(actual.data(), (uintptr_t)cache->data, actual.size()) && actual == raw);
++    ggml_backend_tensor_copy(cache, weights);
++    assert(tesla::d2h(actual.data(), (uintptr_t)weights->data, actual.size()) && actual == packed);
++    ggml_backend_tensor_get(weights, actual.data(), 0, actual.size());
++    assert(actual == raw);
++    ggml_backend_buffer_clear(buf, 0);
++    ggml_backend_tensor_copy(weights, cache);
++    assert(tesla::d2h(actual.data(), (uintptr_t)cache->data, actual.size()) && actual == raw);
++
++    // Late changes of a buffer's scheduling hint must preserve its contents.
++    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_ANY);
++    ggml_backend_tensor_get(weights, actual.data(), 0, actual.size());
++    assert(actual == raw);
++    ggml_backend_buffer_free(wbuf); ggml_backend_buffer_free(buf);
++    ggml_free(wctx); ggml_free(ctx);
++    std::puts("PASS: preallocated SET_ROWS and FA, cache/weight physical layout, copies and usage changes");
++}
+diff --git a/ggml/src/ggml-tesla/test/test_q8_layout.cpp b/ggml/src/ggml-tesla/test/test_q8_layout.cpp
+new file mode 100644
+index 0000000..4225819
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_q8_layout.cpp
+@@ -0,0 +1,320 @@
++// Link the backend host sources with this memory driver in place of tesla-driver.cpp.
++#include "ggml-tesla.h"
++#include "ggml-alloc.h"
++#include "../tesla-driver.h"
++#include "../tesla-abi-fattn.h"
++#include "../tesla-abi-setrows.h"
++#include "../tesla-kernel-abi.h"
++#include "../tesla-repack.h"
++#include <algorithm>
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <future>
++#include <new>
++#include <thread>
++#include <vector>
++
++#ifdef NDEBUG
++#error Assertions must be enabled
++#endif
++
++using bytes = std::vector<unsigned char>;
++static ggml_backend_dev_t dev;
++static ggml_backend_t backend;
++static ggml_backend_buffer_type_t buft;
++static const char *expected_kernel;
++static ggml_tensor *operand;
++static bytes expected_device;
++static unsigned launches, reads, writes;
++static unsigned fail_write, failures;
++static unsigned pause_write;
++static std::promise<void> first_owner_written, reader_ready;
++
++namespace tesla {
++thread_local launch_timing *active_launch_timing = nullptr;
++bool init(device_info &d) { d = {"Host layout test", 3, 0, 512u << 20}; return true; }
++const char *last_error() { return "memory-driver transfer"; }
++void make_current() {}
++bool mem_info(size_t &f, size_t &t) { f = t = 512u << 20; return true; }
++uint64_t alloc(size_t n) { return (uintptr_t)::operator new(n, std::align_val_t(256), std::nothrow); }
++bool free(uint64_t p) { ::operator delete((void *)p, std::align_val_t(256)); return true; }
++void *host_alloc(size_t n) { return std::malloc(n); }
++void host_free(void *p) { std::free(p); }
++bool h2d(uint64_t dst, const void *src, size_t n) {
++    if (++writes >= fail_write && failures) {
++        --failures;
++        std::memcpy((void *)dst, src, n / 2);  // even a partially completed write must recover
++        return false;
++    }
++    std::memcpy((void *)dst, src, n);
++    if (writes == pause_write) {
++        first_owner_written.set_value();
++        reader_ready.get_future().wait();
++    }
++    return true;
++}
++bool d2h(void *dst, uint64_t src, size_t n) {
++    ++reads;
++    std::memcpy(dst, (void *)src, n);
++    return true;
++}
++bool d2d(uint64_t dst, uint64_t src, size_t n) { std::memmove((void *)dst, (void *)src, n); return true; }
++bool memset8(uint64_t dst, uint8_t v, size_t n) { std::memset((void *)dst, v, n); return true; }
++bool load_module(const void *, size_t, std::string &) { return true; }
++bool abi_version(uint32_t &v) { v = TESLA_ABI_VERSION; return true; }
++bool kernel_zero_local(const char *, int) { return true; }
++bool sync() { return true; }
++bool launch(const char *name, unsigned, unsigned, unsigned, const void *args, size_t size, unsigned) {
++    assert(expected_kernel && std::strcmp(name, expected_kernel) == 0);
++    ++launches;
++    uint64_t address;
++    if (!std::strcmp(name, TESLA_SETROWS_KERNEL_Q8)) {
++        assert(size == sizeof(tesla_setrows_params));
++        const auto &p = *static_cast<const tesla_setrows_params *>(args);
++        address = p.dst;
++        assert((void *)address == operand->data);
++        assert(std::memcmp((void *)address, expected_device.data(), expected_device.size()) == 0);
++        // Stand in for the canonical writer on the test's contiguous 2-D rows.
++        for (int i = 0; i < p.ne01; ++i) {
++            int64_t row = p.src1 ? ((const int64_t *)p.src1)[i] : i;
++            ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref((const float *)(p.src0 + i*p.nb01),
++                    (void *)(p.dst + row*p.nb1), p.ne00);
++        }
++        return true;
++    } else if (!std::strcmp(name, "tesla_fa_decode64_q8")) {
++        assert(size == sizeof(tesla_fattn_params));
++        address = static_cast<const tesla_fattn_params *>(args)->k;
++    } else {
++        assert(size == sizeof(tesla_mul_mat_params));
++        address = static_cast<const tesla_mul_mat_params *>(args)->src0;
++    }
++    assert((void *)address == operand->data);
++    assert(std::memcmp((void *)address, expected_device.data(), expected_device.size()) == 0);
++    return true;
++}
++}
++
++struct tensors {
++    ggml_context *ctx = ggml_init({1u << 20, nullptr, true});
++    ggml_backend_buffer_t buf = nullptr;
++    void allocate() { buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); assert(buf); }
++    ~tensors() { ggml_backend_buffer_free(buf); ggml_free(ctx); }
++};
++
++static bytes pattern(ggml_tensor *t, unsigned salt) {
++    bytes data(ggml_nbytes(t));
++    for (size_t i = 0; i < data.size(); ++i) data[i] = (unsigned char)(salt + 7*i + i/97);
++    return data;
++}
++static bytes packed(ggml_tensor *t, const bytes &raw) {
++    bytes result(raw.size());
++    const size_t row = t->nb[1];
++    for (size_t i = 0; i < raw.size(); i += row)
++        tesla_repack_row_q8_0(result.data()+i, raw.data()+i, t->ne[0]/32);
++    assert(result != raw);
++    return result;
++}
++static void check(ggml_tensor *t, const bytes &raw, const bytes &physical) {
++    assert(std::memcmp(t->data, physical.data(), physical.size()) == 0);
++    bytes got(raw.size());
++    ggml_backend_tensor_get(t, got.data(), 0, got.size());
++    assert(got == raw);
++}
++static void upload(ggml_tensor *t, const bytes &v) { ggml_backend_tensor_set(t, v.data(), 0, v.size()); }
++
++static void run(ggml_context *ctx, ggml_tensor *op, const char *kernel, ggml_tensor *physical,
++                const bytes &data, bool success = true) {
++    auto graph = ggml_new_graph_custom(ctx, 32, false);
++    ggml_build_forward_expand(graph, op);
++    assert(ggml_backend_dev_supports_op(dev, op));
++    expected_kernel = kernel;
++    operand = physical;
++    expected_device = data;
++    unsigned before = launches;
++    assert(ggml_backend_graph_compute(backend, graph) == (success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED));
++    assert(launches == before + (success ? 1 : 0));
++    expected_kernel = nullptr;
++}
++
++enum class hint { early, late, never };
++static void weights(hint when, unsigned faults = 0, bool concurrent = false) {
++    tensors model, work;
++    auto w = ggml_new_tensor_2d(model.ctx, GGML_TYPE_Q8_0, 256, 5);
++    auto sibling = ggml_new_tensor_2d(model.ctx, GGML_TYPE_Q8_0, 128, 3);
++    auto half = ggml_new_tensor_1d(model.ctx, GGML_TYPE_F16, 128);
++    auto odd = ggml_new_tensor_2d(model.ctx, GGML_TYPE_Q8_0, 96, 2);
++    auto activation = ggml_new_tensor_2d(work.ctx, GGML_TYPE_F32, 256, 8);
++    auto mm = ggml_mul_mat(work.ctx, w, activation);
++    assert(ggml_backend_dev_supports_op(dev, mm));
++    model.allocate();
++    work.allocate();
++    assert(ggml_backend_dev_supports_op(dev, mm));  // allocated but still unmarked
++    auto raw = pattern(w, 3), second = pattern(sibling, 11), f16 = pattern(half, 23), odd_raw = pattern(odd, 43);
++    auto device = when == hint::never ? raw : packed(w, raw);
++    auto mark = [&] { ggml_backend_buffer_set_usage(model.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS); };
++    ggml_backend_buffer_clear(model.buf, 0x43);
++    if (when == hint::early) mark();
++    unsigned before = reads;
++    upload(w, raw);
++    assert(reads == before);  // whole upload takes no device read
++    check(w, raw, when == hint::early ? device : raw);
++    ggml_backend_tensor_set(sibling, second.data(), 0, 139);
++    if (when == hint::late) mark();
++    ggml_backend_tensor_set(sibling, second.data()+139, 139, second.size()-139);
++    upload(half, f16);
++    upload(odd, odd_raw);
++    assert(ggml_backend_dev_supports_op(dev, mm));
++    check(sibling, second, when == hint::early ? packed(sibling, second) : second);
++    const char *kernel = when == hint::never ? "tesla_mul_mat_vec_q8_0" : "tesla_mul_mat_q8_0_rb64x16";
++    if (faults) {
++        fail_write = writes + 2;  // first owner already packed, second write tears
++        failures = faults;
++        run(work.ctx, mm, kernel, w, device, false);
++        if (faults == 1) {
++            check(w, raw, raw);
++            check(sibling, second, second);
++        } else {
++            bytes slice(97);
++            unsigned before_read = writes;
++            ggml_backend_tensor_get(w, slice.data(), 131, slice.size());
++            assert(std::equal(slice.begin(), slice.end(), raw.begin()+131));
++            assert(writes == before_read);
++        }
++        assert(!failures);
++    }
++    before = reads;
++    std::thread reader;
++    if (concurrent) {
++        pause_write = writes + 1;
++        reader = std::thread([&] {
++            first_owner_written.get_future().wait();
++            reader_ready.set_value();
++            bytes data(second.size());
++            ggml_backend_tensor_get(sibling, data.data(), 0, data.size());
++            assert(data == second);
++        });
++    }
++    run(work.ctx, mm, kernel, w, device);
++    if (reader.joinable()) reader.join();
++    if (when != hint::late) assert(reads == before);
++    check(w, raw, device);
++    check(sibling, second, when == hint::never ? second : packed(sibling, second));
++    check(half, f16, f16);
++    check(odd, odd_raw, odd_raw);
++    ggml_backend_buffer_set_usage(model.buf, when == hint::never ?
++            GGML_BACKEND_BUFFER_USAGE_WEIGHTS : GGML_BACKEND_BUFFER_USAGE_ANY);
++    ggml_backend_buffer_reset(model.buf);
++    before = reads;
++    run(work.ctx, mm, kernel, w, device);
++    assert(reads == before);
++    ggml_backend_tensor_set(w, second.data(), 127, 191);
++    std::copy_n(second.begin(), 191, raw.begin()+127);
++    check(w, raw, when == hint::never ? raw : packed(w, raw));
++}
++
++static void cache(ggml_op first, bool clear) {
++    tensors a;
++    auto k = ggml_new_tensor_2d(a.ctx, GGML_TYPE_Q8_0, 256, 5);
++    auto values = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 256, 2);
++    auto index = ggml_new_tensor_1d(a.ctx, GGML_TYPE_I64, 2);
++    auto store = ggml_set_rows(a.ctx, k, values, index);
++    auto src = ggml_new_tensor_2d(a.ctx, GGML_TYPE_F32, 256, 5);
++    auto cpy = ggml_cpy(a.ctx, src, k);
++    auto view = ggml_view_3d(a.ctx, k, 64, 5, 4, k->nb[1], 68, 0);
++    auto v = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F16, 64, 5, 4);
++    auto q = ggml_new_tensor_3d(a.ctx, GGML_TYPE_F32, 64, 1, 4);
++    auto fa = ggml_flash_attn_ext(a.ctx, q, view, v, nullptr, .125f, 0, 0);
++    for (auto op : {store, cpy, fa}) assert(ggml_backend_dev_supports_op(dev, op));
++    a.allocate();
++    if (clear) ggml_backend_buffer_clear(a.buf, 0);
++    auto raw = pattern(k, 71);
++    upload(k, raw);  // state restore or gate initialization, before any compute
++    ggml_backend_buffer_set_usage(a.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    for (auto op : {store, cpy, fa}) assert(!ggml_backend_dev_supports_op(dev, op));
++    check(k, raw, raw);  // probes predict the hint; get still reads actual storage
++    ggml_backend_buffer_set_usage(a.buf, GGML_BACKEND_BUFFER_USAGE_ANY);
++    auto half = pattern(v, 17);
++    upload(v, half);
++    const int64_t indices[] = {4, 1};
++    ggml_backend_tensor_set(index, indices, 0, sizeof(indices));
++    std::vector<float> floats(256*5);
++    for (size_t i = 0; i < floats.size(); ++i) floats[i] = float(int(i%251)-125);
++    ggml_backend_tensor_set(src, floats.data(), 0, ggml_nbytes(src));
++    ggml_backend_tensor_set(values, floats.data(), 0, ggml_nbytes(values));
++    auto quant = ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref;
++    auto operation = [&](ggml_op op) {
++        if (op == GGML_OP_FLASH_ATTN_EXT) run(a.ctx, fa, "tesla_fa_decode64_q8", k, raw);
++        else if (op == GGML_OP_SET_ROWS) {
++            run(a.ctx, store, TESLA_SETROWS_KERNEL_Q8, k, raw);
++            for (int i = 0; i < 2; ++i) quant(floats.data()+256*i, raw.data()+indices[i]*k->nb[1], 256);
++        } else {
++            run(a.ctx, cpy, TESLA_SETROWS_KERNEL_Q8, k, raw);
++            quant(floats.data(), raw.data(), floats.size());
++        }
++        check(k, raw, raw);
++    };
++    operation(first);
++    ggml_backend_buffer_set_usage(a.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);  // already frozen canonical
++    for (auto op : {GGML_OP_SET_ROWS, GGML_OP_CPY, GGML_OP_FLASH_ATTN_EXT}) operation(op);
++    bytes saved(raw.size());
++    ggml_backend_tensor_get(k, saved.data(), 0, saved.size());
++    auto replacement = pattern(k, 151);
++    upload(k, replacement);
++    upload(k, saved);
++    check(k, raw, raw);
++    check(v, half, half);
++}
++
++static void copied_owners() {
++    tensors source, model, work;
++    auto w = ggml_new_tensor_2d(model.ctx, GGML_TYPE_Q8_0, 256, 4103);  // crosses the 1 MiB scratch boundary
++    auto retired = ggml_dup_tensor(model.ctx, w);
++    auto src = ggml_dup_tensor(source.ctx, w);
++    auto f16 = ggml_new_tensor_1d(work.ctx, GGML_TYPE_F16, ggml_nbytes(retired)/2);
++    auto x = ggml_new_tensor_2d(work.ctx, GGML_TYPE_F32, 256, 8);
++    auto mm = ggml_mul_mat(work.ctx, w, x);
++    model.allocate();
++    source.allocate();
++    // An independently placed owner takes over a previously uploaded Q8 region.
++    auto dead = pattern(retired, 23);
++    upload(retired, dead);
++    assert(ggml_backend_tensor_alloc(model.buf, f16, retired->data) == GGML_STATUS_SUCCESS);
++    work.allocate();
++    auto half = pattern(f16, 13), raw = pattern(src, 83);
++    upload(f16, half);
++    upload(src, raw);
++    ggml_backend_tensor_copy(src, w);
++    std::fill_n(raw.begin()+91, 317, 0xab);
++    ggml_backend_tensor_memset(w, 0xab, 91, 317);
++    ggml_backend_buffer_reset(model.buf);
++    assert(ggml_backend_buffer_init_tensor(model.buf, w) == GGML_STATUS_SUCCESS);
++    ggml_backend_buffer_set_usage(model.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++    check(w, raw, raw);
++    auto device = packed(w, raw);
++    tesla::weight_input input;
++    assert(input.prepare(w) && input.packed && input.address == (uintptr_t)w->data);
++    run(work.ctx, mm, "tesla_mul_mat_q8_0_rb64x16", w, device);
++    check(w, raw, device);
++    check(f16, half, half);
++}
++
++int main() {
++    dev = ggml_backend_reg_dev_get(ggml_backend_tesla_reg(), 0);
++    assert(dev);
++    backend = ggml_backend_dev_init(dev, nullptr);
++    buft = ggml_backend_dev_buffer_type(dev);
++    assert(backend && buft);
++    weights(hint::early);
++    weights(hint::late);
++    weights(hint::never);
++    weights(hint::late, 1);
++    weights(hint::late, 2);  // recovery itself tears, then retries on next dispatch
++    weights(hint::late, 0, true);
++    copied_owners();
++    cache(GGML_OP_SET_ROWS, true);
++    for (auto op : {GGML_OP_SET_ROWS, GGML_OP_CPY, GGML_OP_FLASH_ATTN_EXT}) cache(op, false);
++    ggml_backend_free(backend);
++    std::printf("PASS: early/late/unmarked MUL_MAT, rollback, concurrent get, allocator reuse, four cache flows, %u launches\n", launches);
++}
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index fbb3de8..2a7f388 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -12977,6 +12977,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
+     }
+ 
+     // mixed quant and Q1_0 test cases
++    // Canonical Q8_0 K with F16 V. Cover both sides of the four-query
++    // decode cutoff, GQA, cache strides and a partial final key tile.
++    for (int d : {32, 64, 128}) {
++        for (int nq : {1, 4, 5, 17}) {
++            for (bool mask : {false, true}) {
++                test_cases.emplace_back(new test_flash_attn_ext(d, d, 2, {4, 1}, 113, nq, mask, false,
++                    0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_F16, {0, 2, 1, 3}));
++            }
++        }
++    }
+     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0));
+     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 4, {1, 1}, 128, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_F16));
+     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 96, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0));

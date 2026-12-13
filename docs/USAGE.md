@@ -71,6 +71,11 @@ Do **not** use it for the 3-bit `hq4` models: their extra layers are slow Q3_K w
 whole gain nothing. Checked with `llama-completion -c 2048 -b 64 -ub 64` (2026-12-11): Llama-3.2-1B 2.98 -> 4.52
 tokens per second with the same greedy text as the default and as the CPU; TinyLlama 4.75 -> 5.61.
 
+**Longer context: `-ctk q8_0`** (K cache in 8 bits, V stays f16; needs `-fa on`) roughly doubles the context that
+fits for models that fill the card (Qwen3-0.6B Q8_0 at `-b/-ub 64`: 512 -> 1024 tokens) at no measurable accuracy
+cost on the card (perplexity +0.07% Qwen3, -0.4% LFM2.5) and ~12% less speed. Other quantized cache types (`-ctk q4_0`,
+`-ctv q8_0`) are not supported on the card and stop at load; leave them unset.
+
 ## Embeddings
 
 ```sh
@@ -107,6 +112,14 @@ llama-mtmd-cli -m LFM2.5-VL-450M-Q8_0.gguf --mmproj mmproj-LFM2.5-VL-450m-Q8_0.g
 
 The projector's 100 MB buffer does not fit next to the model at the default context: keep the projector on the CPU
 (`--no-mmproj-offload`) and use `-c 1024 -ub 256`. 7.8 s vs CPU 13.2 s on the test chart.
+
+**Documents with numbers:** LFM2.5-VL drops digits on a dense page (CER 0.022: wrong serial and model numbers,
+$36.25 for $236.25). On the same page (`--image-max-tokens 512`, projector on the CPU, `-c 1536 -ub 256`)
+VisionPsy2-490M Q4_K_M reads it with CER 0.002 in 110 s (CPU 138 s); LightOnOCR-2-1B and HunyuanOCR (Q4_K_M) read it
+exactly but take 230 s and 523 s, most of it their image encoders on the CPU. Use VisionPsy2-490M for text with
+numbers, LFM2.5-VL for quick descriptions. VisionPsy2-490M's 114 MB projector also fits on the card with the model
+fully offloaded at `-c 1536 -ub 256` (drop `--no-mmproj-offload`): image encoding 28 s -> 11 s, the page 115 -> 92 s,
+same text.
 
 ## Whisper
 
