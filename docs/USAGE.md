@@ -145,7 +145,7 @@ sd-cli -m sdxs-512-tinySDdistilled_Q8_0.gguf -p "a red vintage car on a cobblest
 ```
 
 Add `--backend te=cpu,diffusion=TESLA0,vae=TESLA0`: the small text encoder is faster on the CPU, which brings
-the image to about 19 s.
+the image to about 17 s.
 
 SDXS-512 (one step): about 22 s per 512x512 image vs 155 s on the CPU. Pass `--conv-direct on`: the card runs
 convolutions directly (no im2col buffer), and stable-diffusion.cpp's `auto` only measures that on Vulkan, so it would
