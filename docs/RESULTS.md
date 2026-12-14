@@ -85,6 +85,7 @@ is why even a few layers on the card help.
 | Float matrix multiplies and the convolution GEMM route on the fast SGEMM tile | f32 GEMM 34 -> 60 GFLOP/s, f16 17 -> 54; YOLOX-S 1036 -> 734 ms, ArcFace 492 -> 351 ms, SDXS card time 14.2 -> 12.6 s per image, Soprano TTS 1.66x -> 2.4x real time, same outputs |
 | f16 flash attention without local memory (head 128) | Qwen3-0.6B generation at 256 / 512 tokens of context 10.3 -> 12.8 / 8.7 -> 11.9 t/s (+24% / +36%), same outputs |
 | Convolutions with 28/56/88 input channels on the fast SGEMM tile (padded reduction) | SCRFD face detection 1473 -> 1025 ms per image, same outputs |
+| Convolution output channels padded to the fast SGEMM tile | SCRFD face detection 1025 -> 857 ms per image (1473 ms before p108), same outputs |
 
 ## What did not work (kept for reference)
 

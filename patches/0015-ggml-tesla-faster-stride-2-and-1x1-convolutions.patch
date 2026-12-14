@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Sun, 13 Dec 2026 03:27:49 -0600
-Subject: [PATCH 15/21] ggml-tesla: faster stride-2 and 1x1 convolutions
+Subject: [PATCH 15/22] ggml-tesla: faster stride-2 and 1x1 convolutions
 
 CONV_2D gets dedicated kernels for stride-2 3x3 convolutions (coalesced input
 loads) and for 1x1 convolutions (a GEMM). An SDXS-512 image takes about 17 s

@@ -1,0 +1,795 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Mon, 14 Dec 2026 03:42:35 -0600
+Subject: [PATCH 22/22] ggml-tesla: convolution output channels on the fast
+ SGEMM tile
+
+Convolutions whose output-channel count is not a multiple of the SGEMM
+tile's 32 columns ran the leftover channels on the older GEMM. Filters are
+now padded with zero rows and the padded output is staged, copying only the
+real channels, when a cost estimate says it pays; a destination that
+overlaps the input or filters keeps the previous plan. On the GeForce 9600 GT,
+with the same outputs: SCRFD face detection 1025 -> 857 ms per image.
+GGML_TESLA_CONV_OCPAD=0 restores the previous path.
+---
+ ggml/src/ggml-tesla/tesla-conv-plan.h        |  22 ++
+ ggml/src/ggml-tesla/tesla-ops-image.cpp      | 209 ++++++++++++----
+ ggml/src/ggml-tesla/test/test_sgemm_conv.cpp | 240 ++++++++++++++++---
+ 3 files changed, 402 insertions(+), 69 deletions(-)
+ create mode 100644 ggml/src/ggml-tesla/tesla-conv-plan.h
+
+diff --git a/ggml/src/ggml-tesla/tesla-conv-plan.h b/ggml/src/ggml-tesla/tesla-conv-plan.h
+new file mode 100644
+index 0000000..9ed660d
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-conv-plan.h
+@@ -0,0 +1,22 @@
++#ifndef TESLA_CONV_PLAN_H
++#define TESLA_CONV_PLAN_H
++
++#include "tesla-abi-image.h"
++#include <stddef.h>
++
++enum class tesla_im2col_kind { general, point, strip };
++
++// Host scratch layout. A null kernel means the candidate is unavailable.
++struct tesla_conv_gemm_plan {
++    const char *kernel;
++    tesla_im2col_kind gather;
++    bool pitch_strip, stage;
++    int oc_block, band_rows, slots, index_bytes;
++    int64_t kp, weight_bytes;
++    size_t scratch_bytes;
++};
++
++// Evaluate the OC candidate against the feasible c130b GEMM layout.
++tesla_conv_gemm_plan tesla_plan_conv_ocpad(const tesla_conv2d_params &c, bool half, int batches);
++
++#endif
+diff --git a/ggml/src/ggml-tesla/tesla-ops-image.cpp b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+index e2e459f..8431740 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-image.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+@@ -1,6 +1,7 @@
+ #include "ggml.h"
+ #include "tesla-float-gemm.h"
+ #include "tesla-abi-image.h"
++#include "tesla-conv-plan.h"
+ #include "tesla-driver.h"
+ 
+ #include <algorithm>
+@@ -11,7 +12,7 @@
+ 
+ // Bound the entire byte span, including gaps in an input view. The signed
+ // limit also matches the CPU IM2COL channel and batch byte offsets.
+-static bool image_layout(const ggml_tensor *t, unsigned elem) {
++static bool image_layout(const ggml_tensor *t, unsigned elem, uint64_t *bytes = nullptr) {
+     if (!t || tesla::tensor_address(t) % elem) return false;
+     uint64_t span = elem;
+     for (int d = 0; d < 4; ++d) {
+@@ -19,9 +20,15 @@ static bool image_layout(const ggml_tensor *t, unsigned elem) {
+         span += (t->ne[d] - 1) * (uint64_t)t->nb[d];
+         if (span > INT_MAX) return false;
+     }
++    if (bytes) *bytes = span;
+     return true;
+ }
+ 
++// Distances avoid forming an end address that could wrap. Adjacent ranges are disjoint.
++static bool ranges_overlap(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes) {
++    return a <= b ? b - a < a_bytes : a - b < b_bytes;
++}
++
+ static bool conv_axis(int64_t in, int64_t out, int64_t kernel, int stride, int pad, int dilation) {
+     if (kernel < 1 || kernel > INT_MAX || stride < 1 || pad < 0 || dilation < 1) return false;
+     const int64_t reach = (kernel - 1) * dilation;
+@@ -105,7 +112,9 @@ static bool conv_prefers_gemm(const tesla_conv2d_params &c, bool tile_k) {
+ 
+ enum class conv_attempt { unavailable, complete, failed };
+ 
+-static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool half, bool pad) {
++static int round_tile(int n, int tile) { return ((n-1)/tile+1)*tile; }
++
++static tesla_conv_gemm_plan plan_conv_gemm(const tesla_conv2d_params &c, bool half, bool pad, bool ocpad) {
+     constexpr int64_t scratch_cap = 24LL << 20;
+     const int64_t k = int64_t(c.kw)*c.kh*c.ic;
+     const int64_t kp = pad ? (k+15)/16*16 : k;
+@@ -129,22 +138,34 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+     // Each launch handles one batch and one band; CUDA 1.x grids are 16-bit.
+     int grid_rows = 65535*TESLA_FLOAT_MM_ROWS / c.ow;
+     if (pitch_strip) grid_rows = std::min(grid_rows, 65535/xt);
+-    const int max_oc = std::min(c.oc, 65535*TESLA_FLOAT_MM_COLS);
+-    const bool copy_weights = half || pad;
+-    const int index_bytes = copy_weights ? sizeof(int32_t) : 0;
+-    if (row_bytes > scratch_cap - index_bytes || !grid_rows) return conv_attempt::unavailable;
++    const int channels = ocpad ? round_tile(c.oc, 32) : c.oc;
++    const int max_oc = std::min(channels, 65535*TESLA_FLOAT_MM_COLS);
++    const bool copy_weights = half || pad || ocpad;
++    // Keep the compact patch band and SGEMM stores on the allocation's
++    // 256-byte alignment. A four-byte skew breaks sm_11 coalescing.
++    const int index_bytes = ocpad ? 256 : copy_weights ? sizeof(int32_t) : 0;
++    if (row_bytes > scratch_cap - index_bytes || !grid_rows) return {};
+     int oc_block = max_oc;
++    // For a padded band reserve complete spatial tiles in every per-position
++    // region (also in the optional tight gather). Each OC adds a filter row
++    // and a staged output column. Use the same equation in the c128c split.
++    const auto block_capacity = [&](int positions) {
++        const int64_t p = ocpad ? round_tile(positions, 64) : positions;
++        return (scratch_cap - index_bytes - p*position_bytes) / (patch_bytes + (ocpad ? 4*p : 0));
++    };
+     if (copy_weights) {
+         // Share the budget with expanded filters, always leaving room for one output row.
+-        const int64_t budget = std::min(scratch_cap - row_bytes - index_bytes,
+-                                        std::max(patch_bytes, scratch_cap/2));
+-        oc_block = int(std::min<int64_t>(oc_block, budget / patch_bytes));
+-        if (!oc_block) return conv_attempt::unavailable;
++        const int64_t limit = std::min(block_capacity(c.ow), std::max<int64_t>(1, scratch_cap/2 / patch_bytes));
++        if (limit < (ocpad ? 32 : 1)) return {};
++        oc_block = int(std::min<int64_t>(oc_block, limit));
++        if (ocpad) oc_block = oc_block/32*32;
+     }
+     const auto rows_for_block = [&](int block) {
+         const int64_t weight_bytes = copy_weights ? block*patch_bytes : 0;
+-        return int(std::min<int64_t>(std::min(c.oh, grid_rows),
+-                                     (scratch_cap - weight_bytes - index_bytes) / row_bytes));
++        int64_t positions = (scratch_cap - weight_bytes - index_bytes) /
++                            (position_bytes + (ocpad ? 4LL*block : 0));
++        if (ocpad) positions = positions/64*64;
++        return int(std::min<int64_t>(std::min(c.oh, grid_rows), positions/c.ow));
+     };
+     int band_rows = rows_for_block(oc_block);
+     // Keep the original bands and number of IM2COL passes. For example, five
+@@ -155,13 +176,12 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+         band_rows*c.ow >= 64 && tesla_sgemm_available()) oc_block = whole_cols;
+     // A partial spatial tile serializes a c75 edge after every affected SGEMM.
+     // Reserve 8 full CTAs per wave on the 9600 GT, then spend the rest on OCs.
+-    if (copy_weights && oc_block < c.oc && kp % 16 == 0 && c.oc % 128 == 0 &&
++    if (copy_weights && oc_block < channels && kp % 16 == 0 && channels % 128 == 0 &&
+         (band_rows*c.ow) % 64 && tesla_sgemm_available()) {
+-        const int oc_step = c.oc % 256 == 0 ? 256 : 128;
++        const int oc_step = channels % 256 == 0 ? 256 : 128;
+         const int positions = 64 * (8 / (oc_step / 32));
+         const int rows = positions / c.ow;
+-        const int64_t remaining = scratch_cap - index_bytes - positions*position_bytes;
+-        const int block = int(std::min<int64_t>(max_oc, remaining / patch_bytes)) / oc_step * oc_step;
++        const int block = int(std::min<int64_t>(max_oc, block_capacity(positions))) / oc_step * oc_step;
+         // At most 16 bands: a tall, narrow plane would otherwise turn a few launches into many (review r128:
+         // 112->3328 at 16x256 went from 14 to 129 launches).
+         constexpr int max_bands = 16;
+@@ -171,12 +191,14 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+             band_rows = rows;
+         }
+     }
+-    if (pad && oc_block > 32 && band_rows*c.ow < 64) {
++    if ((pad || ocpad) && oc_block > 32 && band_rows*c.ow < 64) {
+         // Trade filter storage for positions only after the existing plan misses a tile.
+         oc_block = 32;
+         band_rows = rows_for_block(oc_block);
+     }
+-    if (pad && (oc_block < 32 || band_rows*c.ow < 64)) return conv_attempt::unavailable;
++    if ((pad || ocpad) && (oc_block < 32 || band_rows*c.ow < 64)) return {};
++    const int positions = band_rows*c.ow;
++    const int slots = ocpad ? round_tile(positions, 64) : positions;
+     const int64_t weight_bytes = copy_weights ? oc_block*patch_bytes : 0;
+ 
+     // Use the same tiled geometries as standalone IM2COL, or its grid-stride
+@@ -185,39 +207,127 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+     if (pointwise && ct <= 65535 && (band_rows*c.ow + tile - 1)/tile <= 65535 && point_kernel.fits)
+         col = &point_kernel;
+     if (strip && ct <= 65535 && xt*band_rows <= 65535 && strip_kernel.fits) col = &strip_kernel;
+-    if (!col->fits || !mm.fits || (half && !expand.fits) || ((stage || (pad && !half)) && !copy.fits))
+-        return conv_attempt::unavailable;
++    if (!col->fits || !mm.fits || (half && !expand.fits) || ((ocpad || stage || (pad && !half)) && !copy.fits))
++        return {};
++
++    const size_t scratch_bytes = size_t(slots*(position_bytes + (ocpad ? 4LL*oc_block : 0)) + weight_bytes + index_bytes);
++    const auto kind = col == &point_kernel ? tesla_im2col_kind::point :
++                      col == &gather ? tesla_im2col_kind::general : tesla_im2col_kind::strip;
++    return {col->name, kind, pitch_strip, stage, oc_block, band_rows, slots, index_bytes, kp, weight_bytes, scratch_bytes};
++}
++
++// Compare the submitted work in nanoseconds. Ordinary gather traffic is common
++// because admission requires the same number of passes over the entire image.
++static double conv_gemm_cost_ns(const tesla_conv2d_params &c, int batches, bool half,
++                                const tesla_conv_gemm_plan &plan, bool ocpad) {
++    constexpr double launch_ns = 2800, bytes_per_ns = 10;
++    const int64_t k = int64_t(c.kw)*c.kh*c.ic;
++    const int blocks = 1 + (c.oc-1)/plan.oc_block;
++    double bytes = plan.index_bytes;
++    double launches = plan.index_bytes != 0;
++    if (ocpad || plan.kp != k) bytes += (int64_t(plan.slots)*4*plan.kp + plan.weight_bytes);
++    if (plan.weight_bytes) {
++        bytes += double(k)*c.oc*(half ? 6 : 8); // source read + f32 write, once per call
++        launches += blocks;
++    }
++    if (ocpad && blocks > 1) {
++        bytes += (round_tile(c.oc, 32)-c.oc)*4*plan.kp;
++        ++launches; // clear the reused dummy rows in the final block
++    }
++    double compute_ns = 0;
++    // At most four geometries, regardless of the number of bands or blocks.
++    for (int last_block = 0; last_block <= 1; ++last_block) {
++        const int cols = last_block ? c.oc%plan.oc_block : plan.oc_block;
++        const int copies = last_block ? int(cols != 0) : c.oc/plan.oc_block;
++        if (!copies) continue;
++        for (int last_band = 0; last_band <= 1; ++last_band) {
++            const int rows = last_band ? c.oh%plan.band_rows : plan.band_rows;
++            const int bands = last_band ? int(rows != 0) : c.oh/plan.band_rows;
++            if (!bands) continue;
++            const double repeats = double(batches)*copies*bands;
++            const int pos = rows*c.ow;
++            const int m = ocpad ? round_tile(pos, 64) : pos;
++            const int n = ocpad ? round_tile(cols, 32) : cols;
++            const int64_t tiled = plan.kp%16 ? 0 : int64_t(m/64*64)*(n/32*32);
++            const int64_t c75 = int64_t(m)*n - tiled;
++            // c75 masks loads/stores but computes whole 32x16 blocks and K panels.
++            // Keep its 20 useful GFLOP/s estimate; for short edges also charge
++            // issued work at 25 GFLOP/s (80->20 SCRFD profile: 24.67).
++            const int64_t c75_slots = int64_t(round_tile(m, TESLA_FLOAT_MM_ROWS)) *
++                                      round_tile(n, TESLA_FLOAT_MM_COLS) - tiled;
++            const double edge_ns = std::max(2.0*plan.kp*c75/20, 2.0*((plan.kp+15)/16*16)*c75_slots/25);
++            compute_ns += repeats*(2.0*plan.kp*tiled/40 + edge_ns);
++            launches += repeats*(2 + plan.stage + ocpad + (tiled && m%64) + (tiled && n%32));
++            if (plan.stage) bytes += repeats*8*pos*k;
++            if (ocpad) bytes += repeats*8*pos*cols;
++        }
++    }
++    return compute_ns + bytes/bytes_per_ns + launches*launch_ns;
++}
+ 
+-    const int64_t col_bytes = band_rows*c.ow*patch_bytes;
+-    const size_t scratch_bytes = size_t(band_rows*row_bytes + weight_bytes + index_bytes);
++tesla_conv_gemm_plan tesla_plan_conv_ocpad(const tesla_conv2d_params &c, bool half, int batches) {
++    const int64_t k = int64_t(c.kw)*c.kh*c.ic;
++    const int plane = c.ow*c.oh, rem = c.oc%32;
++    if (rem <= 16 || plane < 64) return {};
++    const auto padded = plan_conv_gemm(c, half, k%16 != 0, true);
++    if (!padded.kernel || (c.oh-1)/padded.band_rows >= 16) return {};
++
++    tesla_conv_gemm_plan before = {};
++    if (k%16 && c.oc >= 32) before = plan_conv_gemm(c, half, true, false);
++    if (!before.kernel) before = plan_conv_gemm(c, half, false, false);
++    // Each filter block gathers the entire image again regardless of band height.
++    if (!before.kernel || (c.oc-1)/padded.oc_block != (c.oc-1)/before.oc_block) return {};
++
++    const double existing_ns = conv_gemm_cost_ns(c, batches, half, before, false);
++    const double padded_ns = conv_gemm_cost_ns(c, batches, half, padded, true);
++    return padded_ns < existing_ns ? padded : tesla_conv_gemm_plan{};
++}
++
++static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool half, bool pad, bool ocpad) {
++    const auto plan = ocpad ? tesla_plan_conv_ocpad(c, half, batches) : plan_conv_gemm(c, half, pad, false);
++    if (!plan.kernel) return conv_attempt::unavailable;
++    const int64_t k = int64_t(c.kw)*c.kh*c.ic, kp = plan.kp, patch_bytes = kp*4;
++    const int oc_block = plan.oc_block, slots = plan.slots, band_rows = plan.band_rows;
++    const int64_t col_bytes = slots*patch_bytes, weight_bytes = plan.weight_bytes;
++    const int index_bytes = plan.index_bytes;
++    const size_t scratch_bytes = plan.scratch_bytes;
++    const int tile = TESLA_IM2COL_TILE, ct = (c.ic + tile - 1)/tile, xt = (c.ow + tile - 1)/tile;
++    const int plane = c.ow*c.oh;
+     const uint64_t scratch = tesla::alloc(scratch_bytes);
+     if (!scratch) return conv_attempt::unavailable;
+     const bool allow_sgemm = tesla_sgemm_scratch_fits(scratch, scratch_bytes);
+     const uint64_t weights = scratch + col_bytes, index = weights + weight_bytes;
+-    if (pad && !allow_sgemm) return tesla::free(scratch) ? conv_attempt::unavailable : conv_attempt::failed;
+-    const uint64_t col_dst = stage ? index + index_bytes : scratch;
++    if (((pad || ocpad) && !allow_sgemm) || (ocpad && (scratch & 7u)))
++        return tesla::free(scratch) ? conv_attempt::unavailable : conv_attempt::failed;
++    const uint64_t col_dst = plan.stage ? index + index_bytes : scratch;
++    const uint64_t staged_out = index + index_bytes + (plan.stage ? slots*k*4 : 0);
+     // All bands and OC blocks reuse fixed pitches. One clear initializes both sets
+     // of permanent zero tails and the broadcast index; tight staging needs no clear.
+-    bool ok = pad ? tesla::memset8(scratch, 0, size_t(col_bytes + weight_bytes + index_bytes))
++    bool ok = (pad || ocpad) ? tesla::memset8(scratch, 0, size_t(col_bytes + weight_bytes + index_bytes))
+                   : !half || tesla::memset8(index, 0, index_bytes);
+-    const int plane = c.ow*c.oh;
+     for (int oc = 0; ok && oc < c.oc; oc += oc_block) {
+         const int count = std::min(oc_block, c.oc - oc);
++        const int cols = ocpad ? round_tile(count, 32) : count;
++        // Earlier blocks occupied these rows. Restore zeros before the last tile.
++        if (oc && cols > count && !tesla::memset8(weights + count*patch_bytes, 0, (cols-count)*patch_bytes)) {
++            ok = false;
++            break;
++        }
+         const uint64_t filter = c.weights + oc*k*(half ? 2 : 4);
+-        if (copy_weights) {
++        if (weight_bytes) {
+             // One [K,1] matrix per OC. Broadcast index 0 to all matrices.
+             // Widen once for all bands/batches; activations keep their f32 precision.
+             ok = tesla_copy_gemm_rows(filter, k*(half ? 2 : 4), weights, patch_bytes, index, int(k), count, half);
+         }
+         tesla_attn_params m = {};
+-        m.src0 = scratch; m.src1 = copy_weights ? weights : filter;
++        m.src0 = scratch; m.src1 = weight_bytes ? weights : filter;
+         m.nb00 = sizeof(float); m.nb01 = m.nb11 = patch_bytes;
+-        m.nb1 = int64_t(plane)*sizeof(float);
+-        m.ncols_k = kp; m.ncols_dst = count; m.ne02 = m.ne03 = m.ne12 = m.ne13 = 1;
++        m.nb1 = (ocpad ? slots : plane)*sizeof(float);
++        m.ncols_k = kp; m.ncols_dst = cols; m.ne02 = m.ne03 = m.ne12 = m.ne13 = 1;
+         m.type0 = GGML_TYPE_F32;
+         tesla_im2col_params p = {};
+         p.dst = col_dst; p.iw = c.iw; p.ih = c.ih; p.ow = c.ow;
+-        p.kw = c.kw; p.kh = c.kh; p.patch = pitch_strip ? kp : k; p.channel_pitch = c.iw*c.ih;
++        p.kw = c.kw; p.kh = c.kh; p.patch = plan.pitch_strip ? kp : k; p.channel_pitch = c.iw*c.ih;
+         p.sx = c.sx; p.sy = c.sy; p.px = c.px; p.dx = c.dx; p.dy = c.dy;
+         for (int b = 0; ok && b < batches; ++b) {
+             const uint64_t input = c.src + int64_t(b)*c.ic*p.channel_pitch*sizeof(float);
+@@ -226,21 +336,24 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+                 p.positions = p.ow*p.oh;
+                 p.src = input; p.py = c.py - y*c.sy;
+                 unsigned gx = image_grid_x(p.patch), gy = std::min(65535u, p.positions);
+-                if (col != &gather) {
++                if (plan.gather != tesla_im2col_kind::general) {
+                     gy = ct;
+                     gx = xt*p.oh;
+-                    if (col == &point_kernel) {
++                    if (plan.gather == tesla_im2col_kind::point) {
+                         gx = (p.positions + tile - 1)/tile;
+                         p.src += int64_t(y)*c.ow*sizeof(float);
+                     }
+                 }
+-                m.nrows = p.positions;
+-                m.dst = c.dst + ((int64_t(b)*c.oc + oc)*plane + y*c.ow)*sizeof(float);
+-                ok = tesla::launch(col->name, gx, gy, col == &gather ? TESLA_IMAGE_THREADS : TESLA_IM2COL_THREADS,
++                const uint64_t out = c.dst + ((int64_t(b)*c.oc + oc)*plane + y*c.ow)*sizeof(float);
++                m.nrows = ocpad ? round_tile(p.positions, 64) : p.positions;
++                m.dst = ocpad ? staged_out : out;
++                ok = tesla::launch(plan.kernel, gx, gy, plan.gather == tesla_im2col_kind::general ? TESLA_IMAGE_THREADS : TESLA_IM2COL_THREADS,
+                                    &p, sizeof(p)) &&
+-                     (!stage || tesla_copy_gemm_rows(col_dst, k*4, scratch, patch_bytes, index,
++                     (!plan.stage || tesla_copy_gemm_rows(col_dst, k*4, scratch, patch_bytes, index,
+                                                      int(k), p.positions, false)) &&
+-                     tesla_launch_float_gemm(m, false, allow_sgemm);
++                     tesla_launch_float_gemm(m, false, allow_sgemm) &&
++                     (!ocpad || tesla_copy_gemm_rows(staged_out, m.nb1, out, plane*sizeof(float), index,
++                                                     p.positions, count, false));
+             }
+         }
+     }
+@@ -251,9 +364,11 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+ 
+ bool tesla_conv2d(const ggml_tensor *op, bool launch, bool *used_gemm) {
+     const ggml_tensor *w = op->src[0], *src = op->src[1];
++    uint64_t filter_bytes, input_bytes, dst_bytes;
+     if (!w || !src || op->src[2] || (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32) ||
+         src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+-        !image_layout(w, ggml_type_size(w->type)) || !image_layout(src, 4) || !image_layout(op, 4) ||
++        !image_layout(w, ggml_type_size(w->type), &filter_bytes) ||
++        !image_layout(src, 4, &input_bytes) || !image_layout(op, 4, &dst_bytes) ||
+         !ggml_is_contiguous(w) || !ggml_is_contiguous(src) || !ggml_is_contiguous(op)) return false;
+ 
+     const int32_t *v = op->op_params;
+@@ -304,13 +419,23 @@ bool tesla_conv2d(const ggml_tensor *op, bool launch, bool *used_gemm) {
+     if (used_gemm) *used_gemm = false;
+     const bool aligned_k = (int64_t(p.kw)*p.kh*p.ic) % 16 == 0;
+     conv_attempt result = conv_attempt::unavailable;
+-    if (!aligned_k && p.oc >= 32 && p.ow*p.oh >= 64 && conv_kpad_enabled() && tesla_sgemm_available() &&
++    static const bool ocpad_enabled = [] {
++        const char *value = std::getenv("GGML_TESLA_CONV_OCPAD");
++        return !value || std::strcmp(value, "0") != 0;
++    }();
++    if (ocpad_enabled && conv_kpad_enabled() && p.oc%32 > 16 && p.ow*p.oh >= 64 &&
++        !ranges_overlap(p.dst, dst_bytes, p.src, input_bytes) &&
++        !ranges_overlap(p.dst, dst_bytes, p.weights, filter_bytes) &&
++        tesla_sgemm_available() && (force_gemm || (conv_mode.empty() && conv_prefers_gemm(p, true)))) {
++        result = conv_gemm(p, op->ne[3], !f32, !aligned_k, true);
++    }
++    if (result == conv_attempt::unavailable && !aligned_k && p.oc >= 32 && p.ow*p.oh >= 64 && conv_kpad_enabled() && tesla_sgemm_available() &&
+         (force_gemm || (conv_mode.empty() && conv_prefers_gemm(p, true)))) {
+-        result = conv_gemm(p, op->ne[3], !f32, true);
++        result = conv_gemm(p, op->ne[3], !f32, true, false);
+     }
+     if (result == conv_attempt::unavailable &&
+         (force_gemm || (conv_mode.empty() && conv_prefers_gemm(p, aligned_k)))) {
+-        result = conv_gemm(p, op->ne[3], !f32, false);
++        result = conv_gemm(p, op->ne[3], !f32, false, false);
+     }
+     if (result != conv_attempt::unavailable) {
+         if (used_gemm) *used_gemm = result == conv_attempt::complete;
+diff --git a/ggml/src/ggml-tesla/test/test_sgemm_conv.cpp b/ggml/src/ggml-tesla/test/test_sgemm_conv.cpp
+index 49ef308..0fee2f1 100644
+--- a/ggml/src/ggml-tesla/test/test_sgemm_conv.cpp
++++ b/ggml/src/ggml-tesla/test/test_sgemm_conv.cpp
+@@ -8,6 +8,8 @@
+ #include "../tesla-abi-attn.h"
+ #include "../tesla-abi-getrows.h"
+ #include "../tesla-abi-image.h"
++#include "../tesla-conv-plan.h"
++#include "../tesla-float-gemm.h"
+ 
+ #include <algorithm>
+ #include <cassert>
+@@ -25,9 +27,13 @@ static uint64_t scratch = 0x50000000, weights, weight_src, tiled, legacy;
+ static size_t allocated, peak;
+ static int bands, direct, clears, allocations, block_filters;
+ static uint64_t band_interiors;
++static uint64_t physical_tiles, scatter_src, scatter_pitch;
++static int scatters, filter_blocks;
+ static bool numeric, deny_kernel, impulse;
+ static tesla_im2col_params band;
+ static std::vector<float> memory, pixels;
++// For the shared-storage replay, pixels retains the CPU reference input.
++static std::vector<float> shared_pixels;
+ static std::vector<unsigned char> writes;
+ static int k, pitch;
+ 
+@@ -35,6 +41,7 @@ static int k, pitch;
+ // two nonzero taps per OC so every output can be checked in every mode.
+ // All coefficients are exactly representable in binary16 and binary32.
+ static float coeff(int oc, int tap) {
++    if (!shared_pixels.empty()) return oc == 0 && tap == 0 ? 1.0f : 0.0f;
+     if (impulse) return tap == 2 ? 1.0f : 0.0f;
+     if (k <= 64) return ((tap*3 + oc*5) % 13 - 6)*0.125f;
+     if (tap == (oc*59 + 1) % (k-1)) return (oc%7+1)*0.25f;
+@@ -45,7 +52,14 @@ struct Tap { int channel, x, y; float weight; };
+ static std::vector<std::vector<Tap>> taps;
+ 
+ size_t ggml_type_size(ggml_type t) { return t == GGML_TYPE_F16 ? 2 : 4; }
+-bool ggml_is_contiguous(const ggml_tensor *) { return true; }
++bool ggml_is_contiguous(const ggml_tensor *t) {
++    size_t step = ggml_type_size(t->type);
++    for (int i=0; i<4; ++i) {
++        if (t->ne[i] > 1 && t->nb[i] != step) return false;
++        step *= t->ne[i];
++    }
++    return true;
++}
+ bool ggml_is_contiguous_channels(const ggml_tensor *) { return false; }
+ int64_t ggml_nelements(const ggml_tensor *t) { return t->ne[0]*t->ne[1]*t->ne[2]*t->ne[3]; }
+ 
+@@ -118,6 +132,7 @@ static void im2col(const char *name, unsigned gx, unsigned gy, unsigned bx, cons
+     float *dst = region(p.dst,size_t(p.positions)*p.patch);
+     if (!numeric) return;
+     const size_t start = (p.src-base(input))/4;
++    const auto &source = shared_pixels.empty() ? pixels : shared_pixels;
+     const bool point = std::strstr(name,"point") != nullptr;
+     for (unsigned pos=0; pos<p.positions; ++pos) {
+         const int ix = (pos%p.ow)*p.sx-p.px;
+@@ -131,8 +146,8 @@ static void im2col(const char *name, unsigned gx, unsigned gy, unsigned bx, cons
+                 float v = 0;
+                 if (unsigned(y)<p.ih && unsigned(x)<p.iw) {
+                     const size_t at = start+size_t(ic)*p.channel_pitch+unsigned(y)*p.iw+unsigned(x);
+-                    assert(at < pixels.size());
+-                    v = pixels[at];
++                    assert(at < source.size());
++                    v = source[at];
+                 }
+                 row[n++] = v;
+             }
+@@ -141,10 +156,31 @@ static void im2col(const char *name, unsigned gx, unsigned gy, unsigned bx, cons
+ }
+ 
+ static void copy_rows(const tesla_get_rows_params &g, bool half) {
+-    assert(g.ne00 == k && g.ne01 == 1 && g.ne10 == 1 && g.ne12 == 1 && g.ne11 > 0);
++    assert(g.ne01 == 1 && g.ne10 == 1 && g.ne12 == 1 && g.ne11 > 0);
+     assert(g.nb10 == 0 && g.nb11 == 0 && g.nb12 == 0 && g.nb01 == 0);
+-    assert(*region(g.src1,1) == 0 && g.nb2 == 4*pitch);
++    assert(*region(g.src1,1) == 0);
+     assert(g.type0 == (half ? TESLA_TYPE_F16 : TESLA_TYPE_F32));
++    if (scatter_src) {
++        assert(!half && g.src0 == scatter_src && uint64_t(g.nb02) == scatter_pitch);
++        assert(g.ne00 == int(band.positions) && g.ne11 == block_filters && size_t(g.nb2) == output.nb[2]);
++        const int b = int((band.src-base(input))/input.nb[3]);
++        const int start = (output.op_params[3]-band.py)/band.sy*band.ow;
++        const int oc = int((weight_src-base(filter))/filter.nb[3]);
++        assert(g.dst == base(output)+b*output.nb[3]+oc*output.nb[2]+4*start);
++        for (int n=0; n<g.ne11; ++n) {
++            const float *src = region(g.src0+n*g.nb02,g.ne00);
++            for (int r=0; r<g.ne00; ++r) {
++                const size_t out = (g.dst-base(output)+n*g.nb2)/4+r;
++                assert(out < writes.size() && !writes[out]++);
++                if (!shared_pixels.empty()) shared_pixels.at(output.view_offs/4+out) = src[r];
++                if (numeric) assert(src[r] == reference(b,oc+n,(start+r)%band.ow,(start+r)/band.ow));
++            }
++        }
++        scatter_src = 0;
++        ++scatters;
++        return;
++    }
++    assert(g.ne00 == k && g.nb2 == 4*pitch);
+     const bool stage = g.src0 >= scratch && g.src0-scratch < allocated;
+     if (stage) {
+         assert(!half && g.src0 == band.dst && g.dst == scratch && g.ne11 == int(band.positions));
+@@ -154,6 +190,7 @@ static void copy_rows(const tesla_get_rows_params &g, bool half) {
+         assert(g.dst+g.ne11*g.nb2 <= g.src1 && g.src0 >= base(filter));
+         assert((g.src0-base(filter))%g.nb02 == 0 && g.src0+g.ne11*g.nb02 <= base(filter)+filter.nb[3]*filter.ne[3]);
+         weights = g.dst; weight_src = g.src0; block_filters = g.ne11;
++        ++filter_blocks;
+     }
+     for (int r=0; r<g.ne11; ++r) {
+         float *dst = region(g.dst+r*g.nb2, pitch);
+@@ -171,18 +208,32 @@ static void copy_rows(const tesla_get_rows_params &g, bool half) {
+ template<class Params>
+ static void check_band(const Params &m) {
+     const int plane = int(output.ne[0]*output.ne[1]);
+-    assert(m.ncols_k == pitch && m.nb01 == 4*pitch && m.nb11 == 4*pitch && m.nb1 == 4*plane);
++    assert(m.ncols_k == pitch && m.nb01 == 4*pitch && m.nb11 == 4*pitch);
++    const bool staged = m.dst >= scratch && m.dst-scratch < allocated;
+     const uint64_t row = (m.src0-scratch)/(4*pitch);
+-    assert(m.src0 == scratch+row*4*pitch && row+m.nrows <= band.positions);
++    assert(m.src0 == scratch+row*4*pitch);
+     if (weights) assert(scratch+size_t(band.positions)*4*pitch <= weights);
+     const int oc = weights ? int((weight_src-base(filter))/filter.nb[3]+(m.src1-weights)/m.nb11)
+                            : int((m.src1-base(filter))/filter.nb[3]);
+-    assert(oc >= 0 && oc+m.ncols_dst <= output.ne[2]);
++    assert(oc >= 0);
+     const int b = int((band.src-base(input))/input.nb[3]);
+     assert(b < output.ne[3]);
+     const int start = (output.op_params[3]-band.py)/band.sy*band.ow+int(row);
+-    assert(start >= 0 && start+m.nrows <= plane);
+-    assert(m.dst == base(output)+b*output.nb[3]+4*(int64_t(oc)*plane+start));
++    if (staged) {
++        assert(!scatter_src && row == 0 && m.nrows == int((band.positions+63)/64*64));
++        assert(m.ncols_dst == (block_filters+31)/32*32 && m.nb1 >= 4*m.nrows);
++        assert(oc+block_filters <= output.ne[2] && m.src1 == weights);
++        assert(m.src0+size_t(m.nrows)*pitch*4 <= weights);
++        assert(m.dst >= weights+m.ncols_dst*m.nb11+4 && (m.dst-scratch)%256 == 0);
++        if (band.dst != scratch) assert(m.dst >= band.dst+band.positions*uint64_t(k)*4);
++        assert(start >= 0 && start+int(band.positions) <= plane);
++        scatter_src = m.dst;
++        scatter_pitch = m.nb1;
++    } else {
++        assert(row+m.nrows <= band.positions && oc+m.ncols_dst <= output.ne[2]);
++        assert(start >= 0 && start+m.nrows <= plane && size_t(m.nb1) == output.nb[2]);
++        assert(m.dst == base(output)+b*output.nb[3]+oc*output.nb[2]+4*start);
++    }
+     const float *cols = region(m.src0, size_t(m.nrows)*pitch);
+     for (int r=0; r<m.nrows; ++r)
+         for (int j=k; j<pitch; ++j) assert(cols[size_t(r)*pitch+j] == 0);
+@@ -196,14 +247,23 @@ static void check_band(const Params &m) {
+                 if (v != 0) nonzero.emplace_back(j,v);
+             }
+         }
+-        const size_t out = (m.dst-base(output)+n*m.nb1)/4;
++        if (staged && n >= block_filters) {
++            const float *w = region(m.src1+n*m.nb11,pitch);
++            assert(std::all_of(w,w+pitch,[](float v){ return v==0; }));
++        }
++        float *temporary = staged ? region(m.dst+n*m.nb1,m.nrows) : nullptr;
++        const size_t out = staged ? 0 : (m.dst-base(output)+n*m.nb1)/4;
+         for (int r=0; r<m.nrows; ++r) {
+-            assert(!writes[out+r]++);
++            if (!staged) assert(out+r < writes.size() && !writes[out+r]++);
+             if (!numeric) continue;
+             float sum = 0;
+             for (const auto &term : nonzero) sum += cols[size_t(r)*pitch+term.first]*term.second;
+-            const float ref = reference(b,channel,(start+r)%output.ne[0],(start+r)/output.ne[0]);
+-            assert(std::fabs(sum-ref) <= 1e-5f*(1+std::fabs(ref)));
++            if (temporary) temporary[r] = sum;
++            else {
++                if (!shared_pixels.empty()) shared_pixels.at(output.view_offs/4+out+r) = sum;
++                const float ref = reference(b,channel,(start+r)%output.ne[0],(start+r)/output.ne[0]);
++                assert(std::fabs(sum-ref) <= 1e-5f*(1+std::fabs(ref)));
++            }
+         }
+     }
+ }
+@@ -219,7 +279,9 @@ bool launch(const char *name, unsigned gx, unsigned gy, unsigned bx, const void
+     } else if (!std::strcmp(name,"tesla_sgemm_tn_64x32t256")) {
+         const auto &m = *static_cast<const tesla_mul_mat_params *>(args);
+         assert(gx*64 == unsigned(m.nrows) && gy*32 == unsigned(m.ncols_dst) && bx == 256);
+-        check_band(m); tiled += uint64_t(m.nrows)*m.ncols_dst;
++        check_band(m);
++        physical_tiles += uint64_t(m.nrows)*m.ncols_dst;
++        tiled += scatter_src ? uint64_t(band.positions)*block_filters : uint64_t(m.nrows)*m.ncols_dst;
+     } else if (!std::strcmp(name,"tesla_mul_mat_f32")) {
+         const auto &m = *static_cast<const tesla_attn_params *>(args);
+         assert(gx == unsigned((m.nrows+31)/32) && gy == unsigned((m.ncols_dst+15)/16) && bx == 64);
+@@ -244,6 +306,7 @@ bool launch(const char *name, unsigned gx, unsigned gy, unsigned bx, const void
+                             sum += tap.weight*pixels[((size_t(b)*c.ic+tap.channel)*c.ih+iy)*c.iw+ix];
+                     }
+                     assert(!writes[out]++ && sum == reference(b,n,x,y));
++                    if (!shared_pixels.empty()) shared_pixels.at(output.view_offs/4+out) = sum;
+                 }
+         }
+         ++direct;
+@@ -261,19 +324,54 @@ static ggml_tensor dense(ggml_type t, int w, int h, int c, int n, uintptr_t addr
+     return a;
+ }
+ 
++enum class Destination { separate, input_tail, filter_last_float, after_filter };
+ struct FixtureOptions {
+     int dx = 1, dy = 1;
+     bool impulse = false, padded_band_fits = true;
++    bool top_fits = false;
++    int height = 0;
++    Destination dst = Destination::separate;
+ };
+ 
++static void rejected_view(int side, int ic, int oc, int batches, int kw,
++                          size_t channel_pitch, size_t batch_pitch, uintptr_t dst) {
++    input = dense(GGML_TYPE_F32,side,side,ic,batches,0x10000000);
++    filter = dense(GGML_TYPE_F32,kw,kw,ic,oc,0x20000000);
++    output = dense(GGML_TYPE_F32,side,side,oc,batches,dst);
++    output.src[0]=&filter; output.src[1]=&input;
++    output.op_params[0]=output.op_params[1]=output.op_params[4]=output.op_params[5]=1;
++    output.op_params[2]=output.op_params[3]=kw/2;
++    output.nb[2]=channel_pitch; output.nb[3]=batch_pitch;
++    if (dst == base(input)+input.nb[3]) {
++        output.view_src=&input;
++        output.view_offs=input.nb[3];
++        assert(dst+(batches-1)*batch_pitch+(oc-1)*channel_pitch+side*side*4 <=
++               base(input)+batches*input.nb[3]);
++    }
++    allocations=bands=direct=scatters=0;
++    assert(!tesla_conv2d(&output,false,nullptr));
++    assert(!tesla_conv2d(&output,true,nullptr));
++    assert(!allocations && !bands && !direct && !scatters);
++    std::printf("rejected pitched %d->%d @%d batch=%d channel_pitch=%zu\n",ic,oc,side,batches,channel_pitch);
++}
++
+ static void run(int side, int ic, int oc, ggml_type t, int batches=2, int stride=1,
+                 int kw=3, int kh=3, bool values=true, bool split=false, FixtureOptions options={}) {
+     const int pad_x = (kw/2)*options.dx, pad_y = (kh/2)*options.dy;
++    const int height = options.height ? options.height : side;
+     const int ow = (side+2*pad_x-(kw-1)*options.dx-1)/stride+1;
+-    const int oh = (side+2*pad_y-(kh-1)*options.dy-1)/stride+1;
+-    input = dense(GGML_TYPE_F32,side,side,ic,batches,0x10000000);
++    const int oh = (height+2*pad_y-(kh-1)*options.dy-1)/stride+1;
++    input = dense(GGML_TYPE_F32,side,height,ic,batches,0x10000000);
+     filter = dense(t,kw,kh,ic,oc,0x20000000);
+     output = dense(GGML_TYPE_F32,ow,oh,oc,batches,0x30000000);
++    if (options.dst == Destination::input_tail) {
++        output.view_src = &input;
++        output.view_offs = 46080;
++        output.data = reinterpret_cast<void *>(base(input)+output.view_offs);
++    } else if (options.dst == Destination::filter_last_float || options.dst == Destination::after_filter) {
++        const size_t end = base(filter) + ggml_nelements(&filter)*ggml_type_size(t);
++        output.data = reinterpret_cast<void *>(end - (options.dst == Destination::filter_last_float ? 4 : 0));
++    }
+     output.src[0]=&filter; output.src[1]=&input;
+     output.op_params[0]=output.op_params[1]=stride;
+     output.op_params[2]=pad_x; output.op_params[3]=pad_y;
+@@ -283,18 +381,33 @@ static void run(int side, int ic, int oc, ggml_type t, int batches=2, int stride
+     const bool kpad = !setting("GGML_TESLA_CONV_KPAD","0");
+     const bool full_direct = oc%64 == 0 && ow%16 == 0 && oh%16 == 0 && stride == 1;
+     const char *mode = std::getenv("GGML_TESLA_CONV2D");
+-    const bool padded_tile = kpad && options.padded_band_fits && scratch <= 0xf0000000;
++    const bool address_ok = scratch <= 0xf0000000 || options.top_fits;
++    const bool padded_tile = kpad && options.padded_band_fits && address_ok;
+     const bool expect_direct = !setting("GGML_TESLA_CONV2D","gemm") && ((mode && *mode) ||
+         ic<8 || kw!=kh || (kw!=1 && kw!=3) || options.dx!=1 || options.dy!=1 ||
+         (full_direct && !(sgemm && (k%16==0 || padded_tile))));
+-    const bool tile = !expect_direct && sgemm && (k%16==0 || padded_tile) &&
+-                      oc>=32 && ow*oh>=64 && scratch <= 0xf0000000;
++    const bool can_tile = !expect_direct && sgemm && (k%16==0 || padded_tile) &&
++                          ow*oh>=64 && address_ok;
++    tesla_conv2d_params shape = {};
++    shape.ic=ic; shape.oc=oc; shape.ow=ow; shape.oh=oh; shape.kw=kw; shape.kh=kh;
++    shape.sx=shape.sy=stride; shape.dx=options.dx; shape.dy=options.dy;
++    shape.px=pad_x; shape.py=pad_y;
++    const auto candidate = tesla_plan_conv_ocpad(shape,t==GGML_TYPE_F16,batches);
++    const bool ocpad = !expect_direct && sgemm && kpad && !setting("GGML_TESLA_CONV_OCPAD","0") &&
++                       options.dst != Destination::input_tail && options.dst != Destination::filter_last_float &&
++                       candidate.kernel && tesla_sgemm_scratch_fits(scratch,candidate.scratch_bytes);
++    const bool tile = can_tile && (oc>=32 || ocpad);
+     pitch = tile && k%16 ? (k+15)/16*16 : k;
+     numeric = values;
+     impulse = options.impulse;
++    shared_pixels.clear();
+     if (numeric) {
+         pixels.resize(size_t(ggml_nelements(&input)));
+-        if (impulse) {
++        if (options.dst == Destination::input_tail) {
++            std::fill(pixels.begin(),pixels.end(),0.0f);
++            std::fill_n(pixels.begin(),768,1.0f);
++            shared_pixels = pixels;
++        } else if (impulse) {
+             std::fill(pixels.begin(),pixels.end(),0.0f);
+             pixels[2] = 1.0f;
+         } else {
+@@ -308,22 +421,35 @@ static void run(int side, int ic, int oc, ggml_type t, int batches=2, int stride
+             taps[n].push_back({j/(kw*kh),j%kw,j/kw%kh,coeff(n,j)});
+         if (impulse) assert(reference(0,0,0,0) == 1.0f);
+     }
+-    tiled=legacy=weights=weight_src=peak=0;
++    tiled=legacy=weights=weight_src=peak=physical_tiles=scatter_src=0;
++    scatters=filter_blocks=0;
+     bands=direct=clears=allocations=0;
+     block_filters=std::min(oc,65535*TESLA_FLOAT_MM_COLS); // compact f32 uses the filter tensor directly
+     band_interiors=0;
+-    writes.assign(size_t(ggml_nelements(&output)),0);
++    writes.assign(output.nb[3]/4*batches+8,0);
+     bool gemm=false;
++    assert(tesla_conv2d(&output,false,nullptr) && !allocated);
+     assert(tesla_conv2d(&output,true,&gemm) && !allocated);
++    if (!shared_pixels.empty()) {
++        for (size_t i=0; i<size_t(ggml_nelements(&output)); ++i)
++            assert(shared_pixels.at(output.view_offs/4+i) == float(i < 768));
++    }
+     assert(gemm != expect_direct && direct == int(expect_direct));
+     if (gemm) {
+-        assert(tiled == (tile ? band_interiors : 0));
+-        assert(tiled+legacy == writes.size());
+-        assert(clears == int(t==GGML_TYPE_F16 || pitch!=k));
++        assert(tiled == (ocpad ? uint64_t(ggml_nelements(&output)) : tile ? band_interiors : 0));
++        assert(tiled+legacy == uint64_t(ggml_nelements(&output)));
++        assert(scatters == (ocpad ? bands : 0) && !scatter_src);
++        assert(clears == int(t==GGML_TYPE_F16 || pitch!=k || ocpad) + int(ocpad && filter_blocks>1));
++        if (ocpad) assert(legacy == 0 && physical_tiles >= tiled && bands <= 16*filter_blocks*batches);
+         if (split) assert(bands > batches*2);
+         if (scratch > 0xf0000000 && sgemm && kpad && k%16) assert(allocations == 2);
+     }
+-    if (numeric || gemm) assert(std::find(writes.begin(),writes.end(),0)==writes.end());
++    if (numeric || gemm) for (size_t i=0; i<writes.size(); ++i) {
++        const size_t within = i%(output.nb[3]/4);
++        const bool valid = i < batches*output.nb[3]/4 && within/(output.nb[2]/4) < size_t(oc) &&
++                           within%(output.nb[2]/4) < size_t(ow*oh);
++        assert(writes[i] == unsigned(valid));
++    }
+     std::printf("%s %dx%d %d->%d @%d s%d K=%d/%d batch=%d direct=%d bands=%d bytes=%zu tiled=%llu c75=%llu\n",
+                 t==GGML_TYPE_F16?"f16":"f32",kw,kh,ic,oc,side,stride,k,pitch,batches,direct,bands,peak,
+                 (unsigned long long)tiled,(unsigned long long)legacy);
+@@ -346,6 +472,11 @@ int main(int argc, char **) {
+     run(65,193,32,GGML_TYPE_F32,1);
+     if (pitch != k) assert(bands == 2 && tiled == 4160*32 && legacy == 65*32);
+     for (auto t : {GGML_TYPE_F32, GGML_TYPE_F16}) {
++        for (int oc : {2,8,20,28,56,88}) for (int ic : {16,28})
++            run(32,ic,oc,t,2,2);
++        run(291,28,56,t,2,2); // packed multiband output with a partial spatial tile
++        run(16,1918,1272,t); // split OC blocks, final block reuses nonzero filter rows
++        run(129,672,28,t,1); // 16-band limit
+         run(16,1,32,t,1,1,3,1,true,false,{2,1,true});
+         run(16,9,32,t,1,1,3,3,true,false,{2,2});
+         run(160,56,56,t,2,1,3,3,true,true);
+@@ -391,5 +522,60 @@ int main(int argc, char **) {
+     // The zero index also fits here. Only the tight IM2COL staging band crosses.
+     scratch = 0xffff8000;
+     for (auto t : {GGML_TYPE_F32, GGML_TYPE_F16}) run(19,13,39,t,2,1,1,1);
++    // Exact fit ending at UINT32_MAX, then only the staged output crosses.
++    const size_t padded_bytes = (256+32)*144*4 + 256 + 256*32*4;
++    scratch = (uint64_t(1)<<32) - padded_bytes;
++    for (auto t : {GGML_TYPE_F32, GGML_TYPE_F16}) run(16,16,20,t,2,1,3,3,true,false,{1,1,false,true,true});
++    scratch += 8;
++    for (auto t : {GGML_TYPE_F32, GGML_TYPE_F16}) {
++        run(16,16,20,t);
++        if (!direct && !deny_kernel && !setting("GGML_TESLA_SGEMM","0") &&
++            !setting("GGML_TESLA_CONV_KPAD","0") && !setting("GGML_TESLA_CONV_OCPAD","0"))
++            assert(allocations == 2 && peak == padded_bytes && !scatters && !tiled);
++    }
++    scratch = 0x50000000;
++    run(8,16,20,GGML_TYPE_F32,1,1,1,1);
++    assert(!scatters && !tiled && (direct || legacy == 64*20));
++    run(8,57344,511,GGML_TYPE_F32,1,1,1,1,false);
++    assert(!scatters && (direct || bands == 1));
++    if (!direct && tesla_sgemm_available()) assert(tiled == 64*480 && legacy == 64*31);
++    run(16,16,20,GGML_TYPE_F32,1);
++    if (!direct && setting("GGML_TESLA_CONV_KPAD","0")) assert(!tiled && !scatters && legacy == 256*20);
++    rejected_view(8,128,28,2,1,260,7280,0x10000000+32768);
++    rejected_view(16,16,20,1,3,1028,20*1028,0x30000000);
++    const bool enabled = tesla_sgemm_available() && !setting("GGML_TESLA_CONV_OCPAD","0") &&
++                         !setting("GGML_TESLA_CONV_KPAD","0");
++    run(8,32,31,GGML_TYPE_F32,1,1,1,1);
++    assert(!tiled && !scatters && (direct || (legacy == 64*31 && !clears && !filter_blocks)));
++    FixtureOptions view;
++    view.height = 96;
++    view.dst = Destination::input_tail;
++    run(128,512,28,GGML_TYPE_F32,1,1,1,1,true,false,view);
++    assert(direct || (allocations == 1 && bands == 1 && band.positions == 12288 &&
++                      legacy == 12288*28 && !scatters && peak == (24u<<20)));
++    view.height = 0;
++    for (Destination dst : {Destination::filter_last_float, Destination::after_filter}) {
++        view.dst = dst;
++        run(16,512,28,GGML_TYPE_F32,1,1,1,1,false,false,view);
++        assert(scatters == int(!direct && enabled && dst == Destination::after_filter));
++    }
++    // Batch one is the detector profile. Require the actual launches independently
++    // of the helper used to predict routes in the general replay.
++    constexpr int detector[][3] = {{320,28,28}, {320,28,56}, {160,56,56}, {80,88,88}, {80,80,20}};
++    for (auto t : {GGML_TYPE_F32, GGML_TYPE_F16}) {
++        for (const auto &shape : detector) {
++            run(shape[0],shape[1],shape[2],t,1,1,3,3,false);
++            if (!direct && enabled) assert(scatters == bands && tiled && !legacy);
++        }
++        // More batches amortize the one-time clear and copy, keeping this
++        // geometry eligible on both sides of the original sm_11 address limit.
++        scratch = (uint64_t(1)<<32) - padded_bytes;
++        run(16,16,20,t,8,1,3,3,true,false,{1,1,false,true,true});
++        if (!direct && enabled) assert(allocations == 1 && scatters == 8 && peak == padded_bytes);
++        scratch += 8;
++        run(16,16,20,t,8);
++        if (!direct && enabled) assert(allocations == 2 && peak == padded_bytes && !scatters && !tiled);
++        scratch = 0x50000000;
++    }
+     std::puts("CONV_2D host band checks passed");
+ }
