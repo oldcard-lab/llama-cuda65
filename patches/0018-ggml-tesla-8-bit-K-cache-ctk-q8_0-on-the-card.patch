@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Sun, 13 Dec 2026 15:47:28 -0600
-Subject: [PATCH 18/18] ggml-tesla: 8-bit K cache (-ctk q8_0) on the card
+Subject: [PATCH 18/19] ggml-tesla: 8-bit K cache (-ctk q8_0) on the card
 
 The K cache can now be stored as q8_0 with an f16 V cache: cache writes
 quantize rows exactly as ggml's reference rounding, and flash attention

@@ -1,0 +1,711 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Sun, 13 Dec 2026 21:36:53 -0600
+Subject: [PATCH 19/19] ggml-tesla: faster float matrix multiplies and
+ convolutions
+
+Float matrix multiplies and the im2col convolution route now use the
+faster 64x32 SGEMM tile (so far used only by flash attention): f32 GEMM
+34 -> 60 GFLOP/s and f16 17 -> 54 on the GeForce 9600 GT. Most convolutions
+in image generation now take this route, with scratch sized to keep whole
+tiles. On the card, with the same outputs: SDXS image generation 14.2 ->
+12.6 s of card time per image, Soprano speech 1.66x -> 2.4x real time,
+YOLOX-S detection 1036 -> 734 ms, ArcFace face recognition 492 -> 351 ms.
+GGML_TESLA_SGEMM=0 restores the previous path.
+---
+ ggml/src/ggml-tesla/CMakeLists.txt            |   1 +
+ ggml/src/ggml-tesla/ggml-tesla.cpp            |   3 +-
+ ggml/src/ggml-tesla/tesla-driver.cpp          |   4 +
+ ggml/src/ggml-tesla/tesla-driver.h            |   1 +
+ ggml/src/ggml-tesla/tesla-float-gemm.cpp      | 159 +++++++++++++++
+ ggml/src/ggml-tesla/tesla-float-gemm.h        |  12 ++
+ ggml/src/ggml-tesla/tesla-ops-attn.cpp        |   9 +-
+ ggml/src/ggml-tesla/tesla-ops-image.cpp       |  54 ++++--
+ ggml/src/ggml-tesla/test/test_sgemm_conv.cpp  | 117 +++++++++++
+ .../ggml-tesla/test/test_sgemm_dispatch.cpp   | 181 ++++++++++++++++++
+ 10 files changed, 519 insertions(+), 22 deletions(-)
+ create mode 100644 ggml/src/ggml-tesla/tesla-float-gemm.cpp
+ create mode 100644 ggml/src/ggml-tesla/tesla-float-gemm.h
+ create mode 100644 ggml/src/ggml-tesla/test/test_sgemm_conv.cpp
+ create mode 100644 ggml/src/ggml-tesla/test/test_sgemm_dispatch.cpp
+
+diff --git a/ggml/src/ggml-tesla/CMakeLists.txt b/ggml/src/ggml-tesla/CMakeLists.txt
+index 39fdc61..7e58f44 100644
+--- a/ggml/src/ggml-tesla/CMakeLists.txt
++++ b/ggml/src/ggml-tesla/CMakeLists.txt
+@@ -18,6 +18,7 @@ endif()
+ ggml_add_backend_library(ggml-tesla
+     ggml-tesla.cpp
+     tesla-driver.cpp
++    tesla-float-gemm.cpp
+     tesla-ops-cpystrided.cpp
+     tesla-ops-concat.cpp
+     tesla-ops-ssmconv.cpp
+diff --git a/ggml/src/ggml-tesla/ggml-tesla.cpp b/ggml/src/ggml-tesla/ggml-tesla.cpp
+index b6d543d..3725756 100644
+--- a/ggml/src/ggml-tesla/ggml-tesla.cpp
++++ b/ggml/src/ggml-tesla/ggml-tesla.cpp
+@@ -3,6 +3,7 @@
+ #include "ggml-backend-impl.h"
+ #include "ggml-tesla.h"
+ #include "tesla-driver.h"
++#include "tesla-float-gemm.h"
+ #include "tesla-kernel-abi.h"
+ #include "tesla-kq-stage.h"
+ #include "tesla-abi-fattn.h"
+@@ -1385,7 +1386,7 @@ bool tesla_fattn_reserve_and_launch(tesla_backend_context &ctx, const tesla_fatt
+         budget = bytes - 1;
+     }
+     // The sm_11 SGEMM uses 32-bit device addresses.
+-    const bool fits = scratch && (g_device.info.cc_major >= 2 || scratch <= UINT32_MAX-(bytes-1));
++    const bool fits = tesla_sgemm_scratch_fits(scratch, bytes);
+     if (trace) std::fprintf(stderr, "ggml-tesla: FA unfused nq=%u nk=%u heads=%u group_heads=%u chunk=%u scratch=%zu %s\n",
+                             p.nq, p.nk, p.heads, group_heads, chunk, bytes, fits ? "unfused" : "r16-fallback");
+     if (scratch) {
+diff --git a/ggml/src/ggml-tesla/tesla-driver.cpp b/ggml/src/ggml-tesla/tesla-driver.cpp
+index fb65bb8..d32b876 100644
+--- a/ggml/src/ggml-tesla/tesla-driver.cpp
++++ b/ggml/src/ggml-tesla/tesla-driver.cpp
+@@ -276,6 +276,10 @@ bool init(device_info & out) {
+     return true;
+ }
+ 
++int compute_capability_major() {
++    return g_info.cc_major;
++}
++
+ void make_current() {
+     ensure_current();
+ }
+diff --git a/ggml/src/ggml-tesla/tesla-driver.h b/ggml/src/ggml-tesla/tesla-driver.h
+index b4f7d18..f0b389d 100644
+--- a/ggml/src/ggml-tesla/tesla-driver.h
++++ b/ggml/src/ggml-tesla/tesla-driver.h
+@@ -19,6 +19,7 @@ struct device_info {
+ };
+ 
+ bool        init(device_info & out);
++int         compute_capability_major();
+ const char *last_error();
+ void        make_current();
+ bool        mem_info(size_t & free, size_t & total);
+diff --git a/ggml/src/ggml-tesla/tesla-float-gemm.cpp b/ggml/src/ggml-tesla/tesla-float-gemm.cpp
+new file mode 100644
+index 0000000..b052ad9
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-float-gemm.cpp
+@@ -0,0 +1,159 @@
++#include "tesla-float-gemm.h"
++#include "tesla-driver.h"
++#include "tesla-abi-getrows.h"
++#include "tesla-kernel-abi.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++
++static bool launch_c75(const tesla_attn_params &p, bool right_half) {
++    const unsigned gx = ((unsigned)p.nrows + TESLA_FLOAT_MM_ROWS - 1) / TESLA_FLOAT_MM_ROWS;
++    const unsigned gy = (((unsigned)p.ncols_dst + TESLA_FLOAT_MM_COLS - 1) / TESLA_FLOAT_MM_COLS) * p.ne12 * p.ne13;
++    const char *kernel = right_half ? "tesla_mul_mat_f16_f16" :
++                         p.type0 == TESLA_TYPE_F16 ? "tesla_mul_mat_f16" : "tesla_mul_mat_f32";
++    return tesla::launch(kernel,
++                         gx, gy, TESLA_FLOAT_MM_THREADS, &p, sizeof(p));
++}
++
++static const char *const sgemm_kernel = "tesla_sgemm_tn_64x32t256";
++
++bool tesla_sgemm_scratch_fits(uint64_t base, size_t bytes) {
++    return base && bytes && (tesla::compute_capability_major() >= 2 ||
++                             (base <= UINT32_MAX && bytes - 1 <= UINT32_MAX - base));
++}
++
++bool tesla_sgemm_available() {
++    static const bool enabled = [] {
++        const char *setting = std::getenv("GGML_TESLA_SGEMM");
++        return (!setting || std::strcmp(setting, "0") != 0) && tesla::kernel_zero_local(sgemm_kernel, 32);
++    }();
++    return enabled;
++}
++
++bool tesla_widen_gemm_rows(uint64_t src, int64_t pitch, uint64_t dst, uint64_t zero_index, int k, int rows) {
++    // Broadcast index zero to one [K,1] matrix per row, as in the c126 conv route.
++    tesla_get_rows_params g = {};
++    g.src0 = src; g.src1 = zero_index; g.dst = dst;
++    g.ne00 = k; g.ne01 = g.ne10 = g.ne12 = 1; g.ne11 = rows;
++    g.nb02 = pitch; g.nb2 = int64_t(k)*4; g.type0 = TESLA_TYPE_F16;
++    return tesla::launch("tesla_get_rows_f16", 1, std::min(65535, rows), 128, &g, sizeof(g));
++}
++
++static bool pair_aligned(uint64_t base, int64_t row, int64_t plane, int planes, int64_t batch, int batches) {
++    return ((base | row | (planes > 1 ? plane : 0) | (batches > 1 ? batch : 0)) & 7u) == 0;
++}
++
++// Use full tiles only. The caller submits up to two disjoint c75 edges afterwards.
++static bool launch_sgemm_interior(const tesla_attn_params &p, int rows, int cols, int chunk,
++                                  uint64_t scratch, uint64_t index) {
++    tesla_mul_mat_params mm = {};
++    mm.ncols_k = p.ncols_k; mm.ncols_dst = cols;
++    mm.nb01 = scratch ? int64_t(p.ncols_k)*4 : p.nb01;
++    mm.nb11 = p.nb11; mm.nb1 = p.nb1;
++    mm.nb12 = p.nb12; mm.nb2 = p.nb2;
++    const int repeat2 = p.ne12 / p.ne02, repeat3 = p.ne13 / p.ne03;
++    // SGEMM has one linear batch stride per operand. Group equal-stride planes
++    // in dim 2. With repeated A or widened weights, broadcast A inside the group.
++    const int group = !scratch && repeat2 == 1 ? p.ne02 : 1;
++    mm.nb02 = group > 1 ? p.nb02 : 0;
++    const unsigned gy = unsigned(group*repeat2) * (cols/32);
++    for (int a3 = 0; a3 < p.ne03; ++a3) {
++        for (int a2 = 0; a2 < p.ne02; a2 += group) {
++            const uint64_t a = p.src0 + a3*p.nb03 + a2*p.nb02;
++            for (int row = 0; row < rows; row += chunk) {
++                mm.nrows = std::min(chunk, rows-row);
++                mm.src0 = a + row*p.nb01;
++                if (scratch) {
++                    if (!tesla_widen_gemm_rows(mm.src0, p.nb01, scratch, index, p.ncols_k, mm.nrows)) return false;
++                    mm.src0 = scratch;
++                }
++                for (int b3 = a3*repeat3; b3 < (a3+1)*repeat3; ++b3) {
++                    mm.src1 = p.src1 + b3*p.nb13 + (a2*repeat2)*p.nb12;
++                    mm.dst = p.dst + b3*p.nb3 + (a2*repeat2)*p.nb2 + row*4u;
++                    if (!tesla::launch(sgemm_kernel, mm.nrows/64, gy, 256, &mm, sizeof(mm))) return false;
++                }
++            }
++        }
++    }
++    return true;
++}
++
++// Fold both outer dimensions into the tile's single plane index. A singleton
++// source dimension broadcasts, so its effective step along that axis is zero.
++static bool fold_batch(tesla_attn_params &p, bool half) {
++    if ((p.ne02 != 1 && p.ne02 != p.ne12) || (p.ne03 != 1 && p.ne03 != p.ne13)) return false;
++    const int64_t a2 = p.ne02 == 1 ? 0 : p.nb02, a3 = p.ne03 == 1 ? 0 : p.nb03;
++    if (half && (a2 || a3)) return false; // Scratch contains rows of a single A plane.
++    bool inner3 = p.ne12 == 1;
++    if (p.ne12 > 1 && p.ne13 > 1) {
++        if (a3 != p.ne12*a2 || p.nb13 != p.ne12*p.nb12 || p.nb3 != p.ne12*p.nb2) {
++            if (a2 != p.ne13*a3 || p.nb12 != p.ne13*p.nb13 || p.nb2 != p.ne13*p.nb3) return false;
++            inner3 = true;
++        }
++    }
++    p.nb02 = inner3 ? a3 : a2;
++    p.nb12 = inner3 ? p.nb13 : p.nb12;
++    p.nb2 = inner3 ? p.nb3 : p.nb2;
++    // Admission already bounds ceil(N/16) * batches to 65535 for c75.
++    // The folded SGEMM grid has only floor(N/32) blocks per plane.
++    p.ne12 *= p.ne13;
++    p.ne02 = p.nb02 ? p.ne12 : 1;
++    p.ne03 = p.ne13 = 1;
++    return true;
++}
++
++bool tesla_launch_float_gemm(const tesla_attn_params &p, bool right_half, bool allow_sgemm) {
++    const int rows = p.nrows / 64 * 64, cols = p.ncols_dst / 32 * 32;
++    const bool half = p.type0 == TESLA_TYPE_F16;
++    if (!allow_sgemm || right_half || !rows || !cols || p.ncols_k % 16 || p.nb00 != (half ? 2 : 4) ||
++        !pair_aligned(p.src1, p.nb11, p.nb12, p.ne12, p.nb13, p.ne13) ||
++        (!half && !pair_aligned(p.src0, p.nb01, p.nb02, p.ne02, p.nb03, p.ne03)) ||
++        !tesla_sgemm_available()) return launch_c75(p, right_half);
++
++    tesla_attn_params interior = p;
++    constexpr int max_split_planes = 16;
++    if (!fold_batch(interior, half) && int64_t(p.ne12)*p.ne13 > max_split_planes) {
++        return launch_c75(p, false);
++    }
++    uint64_t scratch = 0, index = 0;
++    int chunk = rows;
++    if (half) {
++        // Widen a block of weights once across all its output columns and broadcast batches.
++        // Estimate a conservative 10 GB/s conversion plus 100 us overhead per block.
++        constexpr int64_t cap = 8LL << 20;
++        const int64_t row_bytes = int64_t(p.ncols_k)*4;
++        chunk = std::min(rows, int((cap - 4) / row_bytes / 64) * 64);
++        if (int64_t(chunk/64)*(cols/32) < 8) return launch_c75(p, false);
++        const double elements = double(rows)*p.ncols_k;
++        const double saved = 2*elements*cols*(1/17.09e9 - 1/57e9);
++        const double cost = 6*elements/10e9 + ((rows+chunk-1)/chunk)*100e-6;
++        static const bool widen_ok = tesla::kernel_zero_local("tesla_get_rows_f16");
++        if (saved <= cost || !widen_ok) return launch_c75(p, false);
++        const size_t bytes = size_t(chunk*row_bytes + 4);
++        scratch = tesla::alloc(bytes);
++        if (!scratch) return launch_c75(p, false);
++        if (!tesla_sgemm_scratch_fits(scratch, bytes)) {
++            return tesla::free(scratch) && launch_c75(p, false);
++        }
++        index = scratch + chunk*row_bytes;
++    }
++    const bool ok = (!scratch || tesla::memset8(index, 0, 4)) &&
++                    launch_sgemm_interior(interior, rows, cols, chunk, scratch, index);
++    if (scratch && !tesla::free(scratch)) return false;
++    if (!ok) return false;
++
++    if (rows < p.nrows) {
++        tesla_attn_params edge = p;
++        edge.src0 += rows*p.nb01; edge.dst += rows*4u;
++        edge.nrows -= rows; edge.ncols_dst = cols;
++        if (!launch_c75(edge, false)) return false;
++    }
++    if (cols < p.ncols_dst) {
++        tesla_attn_params edge = p;
++        edge.src1 += cols*p.nb11; edge.dst += cols*p.nb1;
++        edge.ncols_dst -= cols;
++        if (!launch_c75(edge, false)) return false;
++    }
++    return true;
++}
+diff --git a/ggml/src/ggml-tesla/tesla-float-gemm.h b/ggml/src/ggml-tesla/tesla-float-gemm.h
+new file mode 100644
+index 0000000..1d3996b
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-float-gemm.h
+@@ -0,0 +1,12 @@
++#ifndef TESLA_FLOAT_GEMM_H
++#define TESLA_FLOAT_GEMM_H
++
++#include "tesla-abi-attn.h"
++#include <stddef.h>
++
++bool tesla_sgemm_available();
++bool tesla_sgemm_scratch_fits(uint64_t base, size_t bytes);
++bool tesla_launch_float_gemm(const tesla_attn_params &p, bool right_half, bool allow_sgemm = true);
++bool tesla_widen_gemm_rows(uint64_t src, int64_t pitch, uint64_t dst, uint64_t zero_index, int k, int rows);
++
++#endif
+diff --git a/ggml/src/ggml-tesla/tesla-ops-attn.cpp b/ggml/src/ggml-tesla/tesla-ops-attn.cpp
+index b1fea20..a6fe00c 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-attn.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-attn.cpp
+@@ -2,7 +2,7 @@
+ #include "ggml-backend-impl.h"
+ #include "ggml-impl.h"
+ #include "tesla-driver.h"
+-#include "tesla-abi-attn.h"
++#include "tesla-float-gemm.h"
+ 
+ #include <algorithm>
+ #include <cstdint>
+@@ -138,12 +138,7 @@ bool tesla_float_gemm_compute(const ggml_tensor * op) {
+     if (!op->src[0]->data || !op->src[1]->data || !op->data) return false;
+     tesla_attn_params p{};
+     tesla_attn_fill(op, p);
+-    const unsigned gx = ((unsigned)p.nrows + TESLA_FLOAT_MM_ROWS - 1) / TESLA_FLOAT_MM_ROWS;
+-    const unsigned gy = (((unsigned)p.ncols_dst + TESLA_FLOAT_MM_COLS - 1) / TESLA_FLOAT_MM_COLS) * p.ne12 * p.ne13;
+-    const char *kernel = op->src[1]->type == GGML_TYPE_F16 ? "tesla_mul_mat_f16_f16" :
+-                         p.type0 == GGML_TYPE_F16 ? "tesla_mul_mat_f16" : "tesla_mul_mat_f32";
+-    return tesla::launch(kernel,
+-                         gx, gy, TESLA_FLOAT_MM_THREADS, &p, sizeof(p));
++    return tesla_launch_float_gemm(p, op->src[1]->type == GGML_TYPE_F16);
+ }
+ 
+ bool tesla_attn_compute(const ggml_tensor * op) {
+diff --git a/ggml/src/ggml-tesla/tesla-ops-image.cpp b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+index c812b2a..7804524 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-image.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+@@ -1,6 +1,5 @@
+ #include "ggml.h"
+-#include "tesla-abi-attn.h"
+-#include "tesla-abi-getrows.h"
++#include "tesla-float-gemm.h"
+ #include "tesla-abi-image.h"
+ #include "tesla-driver.h"
+ 
+@@ -87,7 +86,13 @@ static bool conv_prefers_gemm(int ic, int oc, int kw, int kh, int sx, int sy, in
+     constexpr int min_ic = 8, direct_oc = 64, direct_tile = 16, rgb_max_oc = 3, rgb_min_pixels = 256*256;
+     if (ic < min_ic || (kw != 1 && kw != 3) || kw != kh || sx > 2 || sy > 2 || dx != 1 || dy != 1) return false;
+     if (oc <= rgb_max_oc && ow*oh >= rgb_min_pixels) return false;
+-    if (sx == 1 && sy == 1 && oc % direct_oc == 0 && ow % direct_tile == 0 && oh % direct_tile == 0) return false;
++    // With the SGEMM tile (c128) the GEMM route also won the SDXS shapes with OC % 64 == 0 (c128 card A/B,
++    // 2026-12-13: e.g. 64->64 @512 449 vs 480 ms, 1280->1280 @32 589 vs 770; the two IC=1920 shapes only after the
++    // c128c scratch split). The tile needs K = KW*KH*IC % 16 == 0; otherwise the c75 GEMM would run (review r128), so
++    // keep the direct exception for those.
++    const bool tile_k = (kw*kh*ic) % 16 == 0;
++    if (!(tesla_sgemm_available() && tile_k) && sx == 1 && sy == 1 && oc % direct_oc == 0 &&
++        ow % direct_tile == 0 && oh % direct_tile == 0) return false;
+     return true;
+ }
+ 
+@@ -111,9 +116,34 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+         oc_block = int(std::min<int64_t>(oc_block, budget / patch_bytes));
+         if (!oc_block) return conv_attempt::unavailable;
+     }
++    const int64_t weight_budget = half ? oc_block*patch_bytes : 0;
++    int band_rows = int(std::min<int64_t>(std::min(c.oh, grid_rows),
++                              (scratch_cap - weight_budget - index_bytes) / row_bytes));
++    // Keep the original bands and number of IM2COL passes. For example, five
++    // blocks of 256 filters each cover 1280 OCs without a c75 edge in every band.
++    const int whole_cols = oc_block / 32 * 32;
++    if (half && whole_cols && whole_cols < oc_block && oc_block < c.oc &&
++        (c.oc-1)/whole_cols == (c.oc-1)/oc_block && k%16 == 0 &&
++        band_rows*c.ow >= 64 && tesla_sgemm_available()) oc_block = whole_cols;
++    // A partial spatial tile serializes a c75 edge after every affected SGEMM.
++    // Reserve 8 full CTAs per wave on the 9600 GT, then spend the rest on OCs.
++    if (half && oc_block < c.oc && k % 16 == 0 && c.oc % 128 == 0 &&
++        (band_rows*c.ow) % 64 && tesla_sgemm_available()) {
++        const int oc_step = c.oc % 256 == 0 ? 256 : 128;
++        const int positions = 64 * (8 / (oc_step / 32));
++        const int rows = positions / c.ow;
++        const int capacity = int((scratch_cap - index_bytes) / patch_bytes);
++        const int block = std::min(max_oc, capacity - positions) / oc_step * oc_step;
++        // At most 16 bands: a tall, narrow plane would otherwise turn a few launches into many (review r128:
++        // 112->3328 at 16x256 went from 14 to 129 launches).
++        constexpr int max_bands = 16;
++        if (block >= oc_step && rows > 0 && rows*c.ow == positions && rows <= grid_rows && c.oh % rows == 0 &&
++            c.oh / rows <= max_bands) {
++            oc_block = block;
++            band_rows = rows;
++        }
++    }
+     const int64_t weight_bytes = half ? oc_block*patch_bytes : 0;
+-    const int band_rows = int(std::min<int64_t>(std::min(c.oh, grid_rows),
+-                              (scratch_cap - weight_bytes - index_bytes) / row_bytes));
+ 
+     // Use the same tiled geometries as standalone IM2COL, or its grid-stride
+     // gather for arbitrary dilation, rectangular filters, strides and padding.
+@@ -133,8 +163,10 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+     if (!col->fits || !mm.fits || (half && !expand.fits)) return conv_attempt::unavailable;
+ 
+     const int64_t col_bytes = band_rows*row_bytes;
+-    const uint64_t scratch = tesla::alloc(size_t(col_bytes + weight_bytes + index_bytes));
++    const size_t scratch_bytes = size_t(col_bytes + weight_bytes + index_bytes);
++    const uint64_t scratch = tesla::alloc(scratch_bytes);
+     if (!scratch) return conv_attempt::unavailable;
++    const bool allow_sgemm = tesla_sgemm_scratch_fits(scratch, scratch_bytes);
+     const uint64_t weights = scratch + col_bytes, index = weights + weight_bytes;
+     bool ok = !half || tesla::memset8(index, 0, index_bytes);
+     const int plane = c.ow*c.oh;
+@@ -144,11 +176,7 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+         if (half) {
+             // One [K,1] matrix per OC. Broadcast index 0 to all matrices.
+             // Widen once for all bands/batches; activations keep their f32 precision.
+-            tesla_get_rows_params g = {};
+-            g.src0 = filter; g.src1 = index; g.dst = weights;
+-            g.ne00 = k; g.ne01 = g.ne10 = g.ne12 = 1; g.ne11 = count;
+-            g.nb02 = 2*k; g.nb2 = patch_bytes; g.type0 = GGML_TYPE_F16;
+-            ok = tesla::launch(expand.name, 1, std::min(65535, count), 128, &g, sizeof(g));
++            ok = tesla_widen_gemm_rows(filter, 2*k, weights, index, int(k), count);
+         }
+         tesla_attn_params m = {};
+         m.src0 = scratch; m.src1 = half ? weights : filter;
+@@ -179,9 +207,7 @@ static conv_attempt conv_gemm(const tesla_conv2d_params &c, int batches, bool ha
+                 m.dst = c.dst + ((int64_t(b)*c.oc + oc)*plane + y*c.ow)*sizeof(float);
+                 ok = tesla::launch(col->name, gx, gy, col == &gather ? TESLA_IMAGE_THREADS : TESLA_IM2COL_THREADS,
+                                    &p, sizeof(p)) &&
+-                     tesla::launch(mm.name, (m.nrows + TESLA_FLOAT_MM_ROWS-1)/TESLA_FLOAT_MM_ROWS,
+-                                   (count + TESLA_FLOAT_MM_COLS-1)/TESLA_FLOAT_MM_COLS,
+-                                   TESLA_FLOAT_MM_THREADS, &m, sizeof(m));
++                     tesla_launch_float_gemm(m, false, allow_sgemm);
+             }
+         }
+     }
+diff --git a/ggml/src/ggml-tesla/test/test_sgemm_conv.cpp b/ggml/src/ggml-tesla/test/test_sgemm_conv.cpp
+new file mode 100644
+index 0000000..0b246a4
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_sgemm_conv.cpp
+@@ -0,0 +1,117 @@
++// Host replay of the c126 band planner and both GEMM dispatches. No device or model required.
++#ifdef NDEBUG
++#error "SGEMM convolution tests require assertions enabled"
++#endif
++#include "ggml.h"
++#include "../tesla-driver.h"
++#include "../tesla-kernel-abi.h"
++#include "../tesla-abi-attn.h"
++#include "../tesla-abi-getrows.h"
++#include "../tesla-abi-image.h"
++
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++bool tesla_conv2d(const ggml_tensor *, bool, bool *);
++static ggml_tensor filter, input, output;
++static uint64_t tiled, legacy, direct, wide, wide_src;
++static tesla_im2col_params band;
++static uint64_t scratch = 0x50000000;
++
++// The fixtures below are dense F16/F32 tensors.
++size_t ggml_type_size(ggml_type t) { return t == GGML_TYPE_F16 ? 2 : 4; }
++bool ggml_is_contiguous(const ggml_tensor *) { return true; }
++bool ggml_is_contiguous_channels(const ggml_tensor *) { return false; }
++int64_t ggml_nelements(const ggml_tensor *t) { return t->ne[0]*t->ne[1]*t->ne[2]*t->ne[3]; }
++
++namespace tesla {
++int compute_capability_major() { return 1; }
++uintptr_t tensor_address(const ggml_tensor *t) { return uintptr_t(t->data); }
++bool kernel_zero_local(const char *, int) { return true; }
++uint64_t alloc(size_t bytes) { assert(bytes <= (24u<<20)); return scratch; }
++bool free(uint64_t p) { return p == scratch; }
++bool memset8(uint64_t, uint8_t, size_t) { return true; }
++
++template<class Params>
++static void check_band(const Params &m) {
++    const int64_t k = band.patch, plane = output.ne[0]*output.ne[1];
++    assert(m.ncols_k == k && m.nb01 == 4*k && m.nb11 == 4*k && m.nb1 == 4*plane);
++    const uint64_t row = (m.src0 - scratch)/(4*k);
++    assert(m.src0 == scratch + row*4*k && row+m.nrows <= band.positions);
++    const bool half = filter.type == GGML_TYPE_F16;
++    const uint64_t base = uintptr_t(filter.data);
++    const uint64_t oc = half ? (wide_src-base)/(2*k) + (m.src1-wide)/(4*k) : (m.src1-base)/(4*k);
++    assert(oc+m.ncols_dst <= uint64_t(output.ne[2]));
++    // Stride-one padded 3x3 fixtures. IM2COL's adjusted pad encodes the band's first row.
++    const uint64_t batch = (band.src-uintptr_t(input.data))/input.nb[3];
++    const uint64_t start = (1-band.py)*output.ne[0] + row;
++    assert(m.dst == uintptr_t(output.data) + batch*output.nb[3] + 4*(oc*plane+start));
++}
++bool launch(const char *name, unsigned gx, unsigned gy, unsigned bx, const void *args, size_t, unsigned) {
++    if (std::strstr(name, "tesla_im2col_") == name) {
++        band = *static_cast<const tesla_im2col_params *>(args);
++        assert(band.dst == scratch);
++    } else if (!std::strcmp(name, "tesla_get_rows_f16")) {
++        const auto &g = *static_cast<const tesla_get_rows_params *>(args);
++        wide = g.dst; wide_src = g.src0;
++        assert(g.nb02 == 2*g.ne00 && g.nb2 == 4*g.ne00);
++    } else if (!std::strcmp(name, "tesla_sgemm_tn_64x32t256")) {
++        const auto &m = *static_cast<const tesla_mul_mat_params *>(args);
++        assert(gx*64 == unsigned(m.nrows) && gy*32 == unsigned(m.ncols_dst) && bx == 256);
++        check_band(m); tiled += uint64_t(m.nrows)*m.ncols_dst;
++    } else if (!std::strcmp(name, "tesla_mul_mat_f32")) {
++        const auto &m = *static_cast<const tesla_attn_params *>(args);
++        check_band(m); legacy += uint64_t(m.nrows)*m.ncols_dst;
++    } else {
++        assert(std::strstr(name, "tesla_conv2d_") == name);
++        ++direct;
++    }
++    return true;
++}
++} // namespace tesla
++
++static ggml_tensor dense(ggml_type t, int w, int h, int c, int n, uintptr_t address) {
++    ggml_tensor a = {};
++    a.type = t; a.ne[0]=w; a.ne[1]=h; a.ne[2]=c; a.ne[3]=n;
++    a.nb[0]=ggml_type_size(t);
++    for (int d=1; d<4; ++d) a.nb[d]=a.nb[d-1]*a.ne[d-1];
++    a.data = reinterpret_cast<void *>(address);
++    return a;
++}
++
++static void run(int side, int ic, int oc, ggml_type t, int batches, bool auto_direct, uint64_t tile_area) {
++    input = dense(GGML_TYPE_F32,side,side,ic,batches,0x10000000);
++    filter = dense(t,3,3,ic,oc,0x20000000);
++    output = dense(GGML_TYPE_F32,side,side,oc,batches,0x30000000);
++    output.src[0]=&filter; output.src[1]=&input;
++    for (int d=0; d<6; ++d) output.op_params[d]=1;
++    tiled=legacy=direct=wide=wide_src=0;
++    bool gemm=false;
++    assert(tesla_conv2d(&output,true,&gemm));
++    const char *mode=std::getenv("GGML_TESLA_CONV2D"), *setting=std::getenv("GGML_TESLA_SGEMM");
++    // auto_direct marks shapes the pre-SGEMM rule kept on the direct kernel; with the SGEMM tile they take GEMM.
++    const bool sgemm_off=setting && !std::strcmp(setting,"0");
++    const bool expect_direct=auto_direct && sgemm_off && !(mode && !std::strcmp(mode,"gemm"));
++    assert(gemm != expect_direct && direct == unsigned(expect_direct));
++    if (gemm) {
++        assert(tiled+legacy == uint64_t(ggml_nelements(&output)));
++        assert(tiled == (setting && !std::strcmp(setting,"0") ? 0 : tile_area*batches));
++    }
++    std::printf("%dx%d %d->%d batch=%d direct=%llu tiled=%llu c75=%llu\n", side,side,ic,oc,batches,
++                (unsigned long long)direct,(unsigned long long)tiled,(unsigned long long)legacy);
++}
++
++int main() {
++    run(32,1280,1280,GGML_TYPE_F16,1,true,1024ull*1280);
++    run(512,64,64,GGML_TYPE_F16,1,true,262144ull*64);
++    run(20,224,224,GGML_TYPE_F32,2,false,384ull*224);
++    run(14,256,256,GGML_TYPE_F16,2,false,192ull*256);
++    run(80,88,88,GGML_TYPE_F32,1,false,0);
++    run(7,512,512,GGML_TYPE_F32,1,false,0);
++    scratch = 0xffff0000;
++    run(20,224,224,GGML_TYPE_F32,2,false,0);
++    run(14,256,256,GGML_TYPE_F16,2,false,0);
++    std::puts("CONV_2D host band checks passed");
++}
+diff --git a/ggml/src/ggml-tesla/test/test_sgemm_dispatch.cpp b/ggml/src/ggml-tesla/test/test_sgemm_dispatch.cpp
+new file mode 100644
+index 0000000..0c2bd9d
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_sgemm_dispatch.cpp
+@@ -0,0 +1,181 @@
++// Host-only. Link tesla-float-gemm.cpp to this recording driver. Run once per
++// switch setting because the backend reads environment switches once per process.
++#ifdef NDEBUG
++#error "SGEMM dispatch tests require assertions enabled"
++#endif
++#include "../tesla-float-gemm.h"
++#include "../tesla-driver.h"
++#include "../tesla-kernel-abi.h"
++#include "../tesla-abi-getrows.h"
++
++#include <cassert>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++static tesla_attn_params op;
++static std::vector<unsigned char> writes;
++static uint64_t scratch = 0x60000000;
++static int cc_major = 1, memsets;
++static size_t reserved;
++static bool deny_alloc, deny_kernel, right_half;
++static bool fail_tile;
++static int tiles, conversions, legacy;
++static tesla_get_rows_params expanded;
++
++static void setup(int m, int n, int k, bool half = false) {
++    op = {};
++    op.src0 = 0x10000000; op.src1 = 0x20000000; op.dst = 0x30000014;
++    op.nrows = m; op.ncols_dst = n; op.ncols_k = k;
++    op.type0 = half ? TESLA_TYPE_F16 : TESLA_TYPE_F32;
++    op.nb00 = half ? 2 : 4;
++    op.nb01 = ((k*op.nb00+7)/8+1)*8; op.nb11 = ((k*4+7)/8+2)*8;
++    op.nb1 = (m+5)*4;
++    op.ne02 = op.ne03 = op.ne12 = op.ne13 = 1;
++    op.nb02 = m*op.nb01+16; op.nb12 = n*op.nb11+32; op.nb2 = n*op.nb1+4;
++    op.nb03 = 4*op.nb02+8; op.nb13 = 6*op.nb12+8; op.nb3 = 6*op.nb2+12;
++    deny_alloc = right_half = false;
++}
++
++// Invert the pitched output address, then independently derive both source
++// row addresses from ggml's two batch broadcast ratios. Holes are invalid.
++static void cell(uint64_t dst, uint64_t a, uint64_t b) {
++    assert(dst >= op.dst);
++    uint64_t off = dst-op.dst;
++    const bool inner3 = op.ne13 > 1 && op.ne12 > 1 && op.nb3 < op.nb2;
++    const auto outer_pitch = inner3 ? op.nb2 : op.nb3;
++    const auto inner_pitch = inner3 ? op.nb3 : op.nb2;
++    const int outer = int(off/outer_pitch); off %= outer_pitch;
++    const int inner = int(off/inner_pitch); off %= inner_pitch;
++    const int i3 = inner3 ? inner : outer, i2 = inner3 ? outer : inner;
++    const int col = int(off/op.nb1); off %= op.nb1;
++    const int row = int(off/4);
++    assert(i3 < op.ne13 && i2 < op.ne12 && col < op.ncols_dst && row < op.nrows && off%4 == 0);
++    const uint64_t expected_a = op.src0 + (i3/(op.ne13/op.ne03))*op.nb03 +
++        (i2/(op.ne12/op.ne02))*op.nb02 + row*op.nb01;
++    assert(a == expected_a && b == op.src1 + i3*op.nb13 + i2*op.nb12 + col*op.nb11);
++    const size_t pos = ((size_t(i3)*op.ne12+i2)*op.ncols_dst+col)*op.nrows+row;
++    assert(!writes[pos]);
++    writes[pos] = 1;
++}
++
++namespace tesla {
++int compute_capability_major() { return cc_major; }
++bool kernel_zero_local(const char *, int) { return !deny_kernel; }
++uint64_t alloc(size_t n) {
++    assert(!reserved && n <= (8u<<20));
++    if (deny_alloc) return 0;
++    reserved = n;
++    return scratch;
++}
++bool free(uint64_t ptr) { assert(reserved && ptr == scratch); reserved = 0; return true; }
++bool memset8(uint64_t dst, uint8_t value, size_t n) {
++    ++memsets;
++    return reserved && dst == scratch+reserved-4 && !value && n == 4;
++}
++bool launch(const char *name, unsigned gx, unsigned gy, unsigned bx, const void *args, size_t bytes, unsigned) {
++    if (!std::strcmp(name, "tesla_get_rows_f16")) {
++        ++conversions;
++        assert(bytes == sizeof(expanded));
++        expanded = *static_cast<const tesla_get_rows_params *>(args);
++        assert(expanded.ne00 == op.ncols_k && expanded.ne01 == 1 && expanded.ne10 == 1 && expanded.ne12 == 1);
++        assert(expanded.nb2 == 4LL*op.ncols_k && expanded.nb02 == op.nb01);
++        assert(expanded.src1 == scratch+reserved-4 && expanded.dst == scratch);
++        assert(size_t(expanded.ne11*expanded.nb2) <= reserved-4 && bx == 128 && gx == 1 && gy > 0);
++    } else if (!std::strcmp(name, "tesla_sgemm_tn_64x32t256")) {
++        ++tiles;
++        if (fail_tile) return false;
++        assert(bytes == sizeof(tesla_mul_mat_params));
++        const auto &p = *static_cast<const tesla_mul_mat_params *>(args);
++        assert(gx*64 == unsigned(p.nrows) && p.ncols_dst % 32 == 0 && p.ncols_dst >= 32);
++        assert(p.ncols_k == op.ncols_k && p.ncols_k%16 == 0 && bx == 256 && gx <= 65535 && gy <= 65535);
++        const unsigned ny = p.ncols_dst/32;
++        assert(gy%ny == 0);
++        for (unsigned plane = 0; plane < gy/ny; ++plane)
++            for (int n = 0; n < p.ncols_dst; ++n) for (int m = 0; m < p.nrows; ++m) {
++                uint64_t a = p.src0+plane*p.nb02+m*p.nb01;
++                const uint64_t b = p.src1+plane*p.nb12+n*p.nb11;
++                assert(((a|b)&7) == 0);
++                if (reserved) {
++                    assert(p.src0 == scratch && p.nb02 == 0 && p.nb01 == expanded.nb2 && m < expanded.ne11);
++                    a = expanded.src0+m*expanded.nb02;
++                }
++                cell(p.dst+plane*p.nb2+n*p.nb1+m*4, a, b);
++            }
++    } else {
++        ++legacy;
++        const char *expected = right_half ? "tesla_mul_mat_f16_f16" :
++                               op.type0 == TESLA_TYPE_F16 ? "tesla_mul_mat_f16" : "tesla_mul_mat_f32";
++        assert(!std::strcmp(name, expected) && bytes == sizeof(tesla_attn_params));
++        const auto &p = *static_cast<const tesla_attn_params *>(args);
++        assert(gx == unsigned((p.nrows+31)/32) && gy == unsigned((p.ncols_dst+15)/16*p.ne12*p.ne13));
++        assert(bx == 64 && p.nb00 == op.nb00 && p.ncols_k == op.ncols_k);
++        for (int z = 0; z < p.ne13; ++z) for (int h = 0; h < p.ne12; ++h)
++            for (int n = 0; n < p.ncols_dst; ++n) for (int m = 0; m < p.nrows; ++m)
++                cell(p.dst+z*p.nb3+h*p.nb2+n*p.nb1+m*4,
++                     p.src0+(z/(p.ne13/p.ne03))*p.nb03+(h/(p.ne12/p.ne02))*p.nb02+m*p.nb01,
++                     p.src1+z*p.nb13+h*p.nb12+n*p.nb11);
++    }
++    return true;
++}
++} // namespace tesla
++
++static void check(int expected_tiles, int expected_edges, int expected_widens = 0) {
++    tiles = conversions = legacy = 0;
++    writes.assign(size_t(op.nrows)*op.ncols_dst*op.ne12*op.ne13, 0);
++    assert(tesla_launch_float_gemm(op, right_half));
++    const char *setting = std::getenv("GGML_TESLA_SGEMM");
++    if (deny_kernel || (setting && !std::strcmp(setting, "0"))) {
++        expected_tiles = expected_widens = 0;
++        expected_edges = 1;
++    }
++    assert(tiles == expected_tiles && legacy == expected_edges && conversions == expected_widens && !reserved);
++    for (unsigned char count : writes) assert(count == 1);
++}
++
++int main(int argc, char **) {
++    deny_kernel = argc > 1;
++    setup(128,64,48); check(1,0);
++    setup(64,32,16); op.ne13=4096;
++    op.nb01=op.nb11=64; op.nb02=op.nb03=4096; op.nb12=op.nb13=2048;
++    op.nb1=256; op.nb2=op.nb3=8192;
++    check(1,0); // r127: one 1 x 4096 tile grid, A shared by every batch
++    setup(64,32,16); op.ne02=op.ne12=3; op.ne03=op.ne13=8;
++    op.nb03=3*op.nb02; op.nb13=3*op.nb12; op.nb3=3*op.nb2;
++    check(1,0); // two contiguous batch dimensions with distinct A planes
++    op.nb02=8*op.nb03; op.nb12=8*op.nb13; op.nb2=8*op.nb3;
++    check(1,0); // all three tensors store dim 3 inside dim 2
++    op.nb13+=8; check(0,1); // 24 planes with incompatible B pitches
++    setup(64,32,16); op.ne03=3; op.ne13=18; check(0,1); // partial A broadcast
++    setup(131,67,16); op.ne02=2; op.ne12=4; op.ne03=2; op.ne13=4; check(8,2);
++    setup(128,64,32); op.ne02=op.ne12=3; check(1,0);
++    setup(64,32,16); op.nb02=op.nb13=4; check(1,0); // unused batch pitches
++    setup(196,256,2304); op.nb1=112*112*4; op.nb2=256*op.nb1; op.nb3=op.nb2;
++    check(1,1); // WHCN band, full-plane pitch
++    setup(63,32,32); check(0,1);
++    setup(64,31,32); check(0,1);
++    setup(64,32,24); check(0,1);
++    setup(64,32,32); op.src1+=4; check(0,1);
++    setup(64,32,32); op.nb01+=4; check(0,1);
++    setup(64,32,32); op.ne12=2; op.nb12+=4; check(0,1);
++    setup(64,32,32); op.nb00=8; check(0,1);
++    setup(64,32,16,true); check(0,1);
++    setup(512,32,16,true); check(0,1); // eight CTAs, widening costs more than the saved GEMM time
++    setup(64,32,32,true); right_half=true; check(0,1);
++    assert(tesla_sgemm_scratch_fits(UINT32_MAX-7, 8));
++    assert(!tesla_sgemm_scratch_fits(UINT32_MAX-7, 9));
++    assert(!tesla_sgemm_scratch_fits(uint64_t(UINT32_MAX)+1, 1));
++    setup(64,256,1024,true); scratch=0xffff0000;
++    memsets=0; check(0,1); assert(memsets == 0);
++    cc_major=2; check(1,0,1);
++    cc_major=1; scratch=0x60000000;
++    setup(193,257,16384,true); op.ne12=op.ne13=2; check(6,2,3);
++    deny_alloc=true; check(0,1);
++    if (tesla_sgemm_available()) {
++        deny_alloc=false; fail_tile=true; tiles=conversions=legacy=0;
++        assert(!tesla_launch_float_gemm(op,false));
++        assert(!reserved && conversions == 1 && tiles == 1 && legacy == 0);
++    }
++    std::puts("SGEMM host dispatch checks passed");
++}

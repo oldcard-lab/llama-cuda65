@@ -116,7 +116,7 @@ The projector's 100 MB buffer does not fit next to the model at the default cont
 **Documents with numbers:** LFM2.5-VL drops digits on a dense page (CER 0.022: wrong serial and model numbers,
 $36.25 for $236.25). On the same page (`--image-max-tokens 512`, projector on the CPU, `-c 1536 -ub 256`)
 VisionPsy2-490M Q4_K_M reads it with CER 0.002 in 110 s (CPU 138 s); LightOnOCR-2-1B and HunyuanOCR (Q4_K_M) read it
-exactly but take 230 s and 523 s, most of it their image encoders on the CPU. Use VisionPsy2-490M for text with
+exactly but take 230 s and 523 s, and GLM-OCR in 204 s, most of it their image encoders on the CPU. Use VisionPsy2-490M for text with
 numbers, LFM2.5-VL for quick descriptions. VisionPsy2-490M's 114 MB projector also fits on the card with the model
 fully offloaded at `-c 1536 -ub 256` (drop `--no-mmproj-offload`): image encoding 28 s -> 11 s, the page 115 -> 92 s,
 same text.
@@ -143,7 +143,7 @@ llama-tts -m Soprano-1.1-80M-Q8_0.gguf -mm mmproj-Soprano-1.1-80M-F16.gguf -ngl 
     -p "Text to speak." -o out.wav
 ```
 
-6.9 s of audio in 4.1 s on the card (1.66x real time) vs 12.3 s on a Phenom II X4 CPU (0.6x).
+6.9 s of audio in 2.8 s on the card (2.4x real time; 4.1 s before p106) vs 12.3 s on a Phenom II X4 CPU (0.6x).
 
 ## Image generation (stable-diffusion.cpp, SDXS-512)
 
@@ -174,14 +174,14 @@ yolox-ggml -m yolox_nano-f32.gguf -i image.jpg -d gpu -b 1
 ```
 
 Nano 105 ms per frame on the card (9.5 fps) vs 232 ms on the CPU; Tiny 305 vs 501 ms; same detections and scores as
-the CPU (raw outputs within 1e-4). YOLOX-S (640x640, official 0.1.1rc0 export) runs 1036 ms vs 1751 ms on the CPU with
-the same detections. Needs CONV_2D_DW, POOL_2D, SIGMOID and the channel-broadcast ADD (p103); with an
+the CPU (raw outputs within 1e-4). YOLOX-S (640x640, official 0.1.1rc0 export) runs 734 ms (p106; 1036 before) vs 1751 ms on
+the CPU with the same detections. Needs CONV_2D_DW, POOL_2D, SIGMOID and the channel-broadcast ADD (p103); with an
 older build the graph fails on an unsupported op and the program prints garbage.
 
 ## Face detection and recognition (SCRFD + ArcFace via ggml)
 
 A ggml port of InsightFace SCRFD `det_10g` (640x640) and ArcFace `w600k_r50` (112x112) runs on this ggml: SCRFD
-1503 ms on the card vs 2367 ms on the CPU, ArcFace 492 vs 1018 ms, outputs within 5e-6 of the CPU and face embeddings
+1474 ms on the card vs 2367 ms on the CPU, ArcFace 351 vs 1018 ms (p106), outputs within 5e-6 of the CPU and face embeddings
 cos 0.9998+ vs onnxruntime end to end. CONV_2D picks per shape between the direct kernels and an internal IM2COL + GEMM
 route (p104); with p103 the card was slower than the CPU on these graphs.
 
@@ -199,4 +199,5 @@ kernel use 8 query rows per block; `GGML_TESLA_FA_TRACE=1` prints the plan chose
 `GGML_TESLA_CONV2D=gemm` / `=direct` forces one CONV_2D route for every convolution (default: chosen per shape;
 direct only for stride 1 with output channels a multiple of 64 on 16x16-tiled planes, under 8 input channels, and
 the RGB output conv of a large image).
+`GGML_TESLA_SGEMM=0` keeps float matrix multiplies and the convolution GEMM route on the older GEMM (p105 speed).
 `GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.

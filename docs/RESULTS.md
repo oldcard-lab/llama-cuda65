@@ -82,6 +82,7 @@ is why even a few layers on the card help.
 | Depthwise convolution, pooling, SIGMOID, channel-broadcast ADD/MUL, tiled im2col | YOLOX-Nano 105 ms vs CPU 232 ms (Tiny 305 vs 501), same detections |
 | CONV_2D through IM2COL + GEMM where that is faster, route chosen per shape | Face detection SCRFD 640 1.50 s vs CPU 2.37 s, ArcFace 492 vs 1018 ms (direct kernels: 2.78 s / 1.57 s); SDXS unchanged |
 | 8-bit K cache (`-ctk q8_0`): cache write and flash attention read q8_0 K | Qwen3-0.6B Q8_0 fits 1024 tokens of context instead of 768 (+33%); perplexity unchanged on the card; ~12% slower |
+| Float matrix multiplies and the convolution GEMM route on the fast SGEMM tile | f32 GEMM 34 -> 60 GFLOP/s, f16 17 -> 54; YOLOX-S 1036 -> 734 ms, ArcFace 492 -> 351 ms, SDXS card time 14.2 -> 12.6 s per image, Soprano TTS 1.66x -> 2.4x real time, same outputs |
 
 ## What did not work (kept for reference)
 
