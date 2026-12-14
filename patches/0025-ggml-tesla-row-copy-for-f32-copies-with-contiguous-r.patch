@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Mon, 14 Dec 2026 12:35:47 -0600
+Subject: [PATCH 25/25] ggml-tesla: row copy for f32 copies with contiguous
+ rows
+
+---
+ ggml/src/ggml-tesla/tesla-kernels-act.cu |  6 +++++-
+ ggml/src/ggml-tesla/tesla-ops-act.cpp    | 26 +++++++++++++++++++++++-
+ 2 files changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-act.cu b/ggml/src/ggml-tesla/tesla-kernels-act.cu
+index 313f6b4..b9d5a67 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-act.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-act.cu
+@@ -178,7 +178,7 @@ static __device__ __forceinline__ float tesla_phase_trig(float x) {
+     return negative ? -y : y;
+ }
+ 
+-enum tesla_row_function { ROW_GELU_ERF, ROW_EXP, ROW_SIN, ROW_COS, ROW_CLAMP, ROW_SIGMOID };
++enum tesla_row_function { ROW_GELU_ERF, ROW_EXP, ROW_SIN, ROW_COS, ROW_CLAMP, ROW_SIGMOID, ROW_COPY };
+ 
+ template<tesla_row_function Fn>
+ static __device__ __forceinline__ void tesla_act_rows(const tesla_act_rows_params &p) {
+@@ -197,6 +197,7 @@ static __device__ __forceinline__ void tesla_act_rows(const tesla_act_rows_param
+                 case ROW_SIGMOID: y = 1.0f / (1.0f + expf(-x)); break;
+                 case ROW_SIN: y = tesla_phase_trig<false>(x); break;
+                 case ROW_COS: y = tesla_phase_trig<true>(x); break;
++                case ROW_COPY: y = x; break;
+                 default: {
+                     const float capped = x < p.upper ? x : p.upper;
+                     y = capped > p.lower ? capped : p.lower;
+@@ -218,4 +219,7 @@ TESLA_ROW_ENTRY(tesla_sigmoid_f32,  ROW_SIGMOID)
+ TESLA_ROW_ENTRY(tesla_sin_f32,      ROW_SIN)
+ TESLA_ROW_ENTRY(tesla_cos_f32,      ROW_COS)
+ TESLA_ROW_ENTRY(tesla_clamp_f32,    ROW_CLAMP)
++// c137: f32 CONT/CPY between layouts with contiguous rows (attention head permutes). The generic
++// tesla_act_elementwise splits a 64-bit index per element, which sm_11 emulates (SDXS: 9.8 ms per 2.6 MB permute).
++TESLA_ROW_ENTRY(tesla_copy_rows_f32, ROW_COPY)
+ #undef TESLA_ROW_ENTRY
+diff --git a/ggml/src/ggml-tesla/tesla-ops-act.cpp b/ggml/src/ggml-tesla/tesla-ops-act.cpp
+index d536821..6e3c3c3 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-act.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-act.cpp
+@@ -6,6 +6,7 @@
+ #include "tesla-smallops.h"
+ 
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ 
+@@ -123,6 +124,27 @@ bool tesla_act_supported(const ggml_tensor *op) {
+     }
+ }
+ 
++// c137: an f32 -> f32 CONT/CPY whose source and destination both have contiguous rows of the same shape copies row
++// by row (one 32-bit row split per block) instead of splitting a 64-bit index per element.
++// GGML_TESLA_COPY_ROWS=0 restores the elementwise kernel.
++static bool tesla_copy_rows_eligible(const ggml_tensor *op) {
++    static const bool enabled = [] {
++        const char *v = std::getenv("GGML_TESLA_COPY_ROWS");
++        return !(v && std::strcmp(v, "0") == 0);
++    }();
++    if (!enabled || (op->op != GGML_OP_CONT && op->op != GGML_OP_CPY)) return false;
++    const ggml_tensor *a = op->src[0];
++    uint64_t count;
++    // r137 N3: fully contiguous copies keep the flat tesla_copy_f32_contig (better for narrow rows).
++    return a != nullptr && a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
++           !(ggml_is_contiguous(a) && ggml_is_contiguous(op)) &&
++           a->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) && ggml_are_same_shape(a, op) &&
++           tesla_act_count(op, count) && count / op->ne[0] <= INT32_MAX &&
++           ((tesla::tensor_address(a) | tesla::tensor_address(op) | a->nb[1] | a->nb[2] | a->nb[3] |
++             op->nb[1] | op->nb[2] | op->nb[3]) % sizeof(float)) == 0 &&
++           tesla::kernel_zero_local("tesla_copy_rows_f32");
++}
++
+ bool tesla_act_compute(const ggml_tensor *op) {
+     if (!tesla_act_supported(op) || op->src[0]->data == nullptr || op->data == nullptr) return false;
+     if (op->src[1] != nullptr && op->src[1] != op && op->src[1]->data == nullptr) return false;
+@@ -130,7 +152,9 @@ bool tesla_act_compute(const ggml_tensor *op) {
+     unsigned gx, gy;
+     uint64_t count;
+     if (!tesla_act_count(op, count) || !tesla_smallops_grid(count, gx, gy)) return false;
+-    if (const char *name = tesla_act_rows_kernel(op)) {
++    const char *row_name = tesla_act_rows_kernel(op);
++    if (!row_name && tesla_copy_rows_eligible(op)) row_name = "tesla_copy_rows_f32";
++    if (const char *name = row_name) {
+         const ggml_tensor *a = op->src[0];
+         tesla_act_rows_params rows = {};
+         rows.src = (uintptr_t)a->data; rows.dst = (uintptr_t)op->data;

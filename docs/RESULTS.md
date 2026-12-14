@@ -89,6 +89,7 @@ is why even a few layers on the card help.
 | Large max-pool windows from shared memory | YOLOX-S detection 734 -> 702 ms per frame, same outputs |
 | Convolution positions padded to the SGEMM tile when it pays | ArcFace face recognition 351 -> 333 ms per face, same outputs |
 | SSE2 Q8_0 dot for host CPUs without SSSE3 (ggml-cpu) | Qwen generation +1.6-3.5% (output projection on the CPU), same text |
+| Row copy for f32 copies with contiguous rows (attention head permutes) | SDXS sample 8.87 -> 8.69 s, same image |
 
 ## What did not work (kept for reference)
 

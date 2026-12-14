@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Mon, 14 Dec 2026 10:44:38 -0600
-Subject: [PATCH 24/24] ggml-tesla: position padding; ggml-cpu: SSE2 Q8_0 dot;
+Subject: [PATCH 24/25] ggml-tesla: position padding; ggml-cpu: SSE2 Q8_0 dot;
  opt-in launch profile
 
 Convolution bands now pad their positions to the SGEMM tile height when a

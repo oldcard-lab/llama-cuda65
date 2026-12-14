@@ -164,6 +164,9 @@ SDXS-512 (one step): about 22 s per 512x512 image vs 155 s on the CPU. Pass `--c
 convolutions directly (no im2col buffer), and stable-diffusion.cpp's `auto` only measures that on Vulkan, so it would
 pick the im2col path (66 s). SD-Turbo and larger models do not fit 512 MB.
 
+Pass `--flash-attn off` on this card: with `auto`, stable-diffusion.cpp first times flash attention on test shapes,
+runs out of its time budget and switches it off anyway, which costs about 1.5 s per run (same image).
+
 ## Object detection (YOLOX via ggml)
 
 A small ggml YOLOX detector (the whole graph on one backend) builds against this
@@ -209,4 +212,5 @@ the new ones for head size 64 (default: head 128 only, where they are 24-36% fas
 `GGML_TESLA_POOL=old` uses the previous POOL_2D kernel for large max-pool windows (p109 speed).
 `GGML_TESLA_CONV_MPAD=0` keeps convolution position remainders on the older GEMM (p110 speed).
 `GGML_TESLA_PROFILE=4` adds a per-launch table (kernel, calls, ms, SGEMM GFLOP/s) after the per-op table.
+`GGML_TESLA_COPY_ROWS=0` keeps f32 copies with contiguous rows on the elementwise copy (p112 speed).
 `GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.
