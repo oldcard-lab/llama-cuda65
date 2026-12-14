@@ -1,0 +1,459 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Sun, 13 Dec 2026 23:52:12 -0600
+Subject: [PATCH 20/20] ggml-tesla: f16 flash attention without local memory
+
+The f16 flash-attention decode and head-128 prompt kernels spilled per-thread
+accumulators to local memory, which on sm_1x is uncached device memory. They
+now keep them in shared memory. On the GeForce 9600 GT this is used for head
+size 128, where generation at depth gets faster with the same outputs:
+Qwen3-0.6B Q8_0 10.3 -> 12.8 t/s at 256 tokens of context and 8.7 -> 11.9 at
+512. Head-64 models measured no gain and keep the previous kernels.
+GGML_TESLA_FA16_SHARED=0 restores the previous kernels everywhere, =1 also
+uses the new ones for head 64.
+---
+ .../src/ggml-tesla/tesla-fattn-f16-shared.cuh | 341 ++++++++++++++++++
+ ggml/src/ggml-tesla/tesla-kernels-fattn.cu    |  12 +-
+ ggml/src/ggml-tesla/tesla-ops-fattn.cpp       |  13 +
+ 3 files changed, 361 insertions(+), 5 deletions(-)
+ create mode 100644 ggml/src/ggml-tesla/tesla-fattn-f16-shared.cuh
+
+diff --git a/ggml/src/ggml-tesla/tesla-fattn-f16-shared.cuh b/ggml/src/ggml-tesla/tesla-fattn-f16-shared.cuh
+new file mode 100644
+index 0000000..fc85a4e
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-fattn-f16-shared.cuh
+@@ -0,0 +1,341 @@
++// Wide f16 entries only. Keep the existing head-32, q8 and A/B templates isolated under nvcc 6.5.
++
++static __device__ __forceinline__ void fa_prompt128_f16_shared(const tesla_fattn_params &p, float *shared_out) {
++    const int d = 128, rows = TESLA_FA_ROWS_128;
++    // Reclaim the four output rows' 2 KiB from the staging panel.
++    const int width = 32;
++    __shared__ tesla_fa_slice s;
++    __shared__ float tile[16 * (width + 1)], q[rows*d];
++    __shared__ volatile float work[rows*16];
++    __shared__ int live[rows];
++    int lane = threadIdx.x & 15;
++    int r = threadIdx.x >> 4;
++    unsigned iq = blockIdx.x * rows + r;
++    volatile float *w = work + r * 16;
++    if (!threadIdx.x) fa_slice(p, d, s);
++    __syncthreads();
++    #pragma unroll
++    for (int col = 0; col < d; col += 16) {
++        q[r*d + col + lane] = iq < p.nq ?
++            fa_read_q(p.q + (s.q + iq * p.qs.row + (col + lane) * 4u)) * p.scale : 0.0f;
++    }
++    __syncthreads();
++
++    float row_max = -INFINITY, sum = 0.0f;
++    #pragma unroll
++    for (int c = 0; c < d/16; ++c) {
++        shared_out[r*d + c*16 + lane] = 0.0f;
++    }
++
++    for (unsigned first = 0; first < p.nk; first += 16) {
++        unsigned key = first + lane;
++        float bias = -INFINITY;
++        if (iq < p.nq && key < p.nk) {
++            bias = p.mask ? fa_bias(p.mask + (s.mask + iq * p.ms.row + key * 2u)) : 0.0f;
++        }
++        if (p.mask) {
++            float any = fa_reduce16(w, lane, bias != -INFINITY ? 1.0f : 0.0f, 1);
++            if (!lane) live[r] = any != 0.0f;
++            __syncthreads();
++            int any_row = 0;
++            #pragma unroll
++            for (int i = 0; i < rows; ++i) any_row |= live[i];
++            if (!any_row) {
++                __syncthreads();  // all warps consumed live[] before its reuse
++                continue;
++            }
++        }
++
++        float dot = 0.0f;
++        #pragma unroll
++        for (int col = 0; col < d; col += width) {
++            fa_stage<width>(tile, p.k + s.k, p.ks.row, first, p.nk, col, rows);
++            __syncthreads();
++            if (bias != -INFINITY) {
++                #pragma unroll 8
++                for (int i = 0; i < width; ++i) dot += q[r*d + col + i] * tile[lane*(width + 1) + i];
++            }
++            __syncthreads();
++        }
++        float score = bias == -INFINITY ? -INFINITY : dot + bias;
++        float next = fmaxf(row_max, fa_reduce16(w, lane, score, 1));
++        float keep = next == row_max ? 1.0f : expf(row_max - next);
++        float weight = score == -INFINITY ? 0.0f : expf(score - next);
++        sum = sum * keep + fa_reduce16(w, lane, weight, 0);
++        row_max = next;
++        w[lane] = weight;
++
++        #pragma unroll
++        for (int col = 0; col < d; col += width) {
++            fa_stage<width>(tile, p.v + s.v, p.vs.row, first, p.nk, col, rows);
++            __syncthreads();
++            #pragma unroll
++            for (int c = 0; c < width/16; ++c) {
++                shared_out[r*d + col + c*16 + lane] *= keep;
++            }
++            #pragma unroll
++            for (int j = 0; j < 16; ++j) {
++                float a = w[j];
++                if (a != 0.0f) {
++                    #pragma unroll
++                    for (int c = 0; c < width/16; ++c) {
++                        shared_out[r*d + col + c*16 + lane] += a * tile[j*(width + 1) + c*16 + lane];
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++    if (iq < p.nq) {
++        float inv = sum == 0.0f ? 0.0f : 1.0f / sum;
++        #pragma unroll
++        for (int c = 0; c < d/16; ++c) {
++            float value = shared_out[r*d + c*16 + lane];
++            fa_write(p.dst + (s.dst + (iq * p.heads * d + c*16 + lane) * 4u), value * inv);
++        }
++    }
++}
++
++template <int d>
++static __device__ __forceinline__ void fa_decode_f16_shared(const tesla_fattn_params &p, float *q, float *partial) {
++    __shared__ tesla_fa_slice s;
++    __shared__ volatile float scratch[TESLA_FA_DECODE_THREADS];
++    __shared__ volatile unsigned exchange[TESLA_FA_DECODE_THREADS];
++    __shared__ float maxima[8], sums[8];
++    int lane = threadIdx.x & 15;
++    int group = threadIdx.x >> 4;
++    unsigned iq = blockIdx.x;
++    volatile float *w = scratch + group * 16;
++    if (!threadIdx.x) fa_slice(p, d, s);
++    __syncthreads();
++    if (threadIdx.x < d) q[threadIdx.x] =
++        p.scale * fa_read_q(p.q + (s.q + iq * p.qs.row + threadIdx.x * 4u));
++    __syncthreads();
++
++    // Each half-warp owns one partial row until the merge.
++    #pragma unroll
++    for (int c = 0; c < d/16; ++c) {
++        partial[group*d + (c/2)*32 + 2*lane + c%2] = 0.0f;
++    }
++    float row_max = -INFINITY, sum = 0.0f;
++    for (unsigned key = group; key < p.nk; key += 8) {
++        float bias = 0.0f;
++        if (p.mask) {
++            if (!lane) w[0] = fa_bias(p.mask + (s.mask + iq * p.ms.row + key * 2u));
++            bias = w[0];
++            if (bias == -INFINITY) continue;
++        }
++        float dot = 0.0f;
++        #pragma unroll
++        for (int c = 0; c < d/32; ++c) {
++            const unsigned *k = (const unsigned *)(p.k + (s.k + key * p.ks.row));
++            unsigned pair = fa_decode_pair(k + c*16, lane, exchange + group*16);
++            float lo = tesla_half_to_float((unsigned short)pair);
++            float hi = tesla_half_to_float((unsigned short)(pair >> 16));
++            dot += q[c*32 + 2*lane]     * lo;
++            dot += q[c*32 + 2*lane + 1] * hi;
++        }
++        float score = fa_reduce16(w, lane, dot, 0) + bias;
++        if (!lane) {
++            float keep = 1.0f, add = 1.0f;
++            if (score > row_max) {
++                keep = expf(row_max - score);
++                row_max = score;
++            } else {
++                add = score == -INFINITY ? 0.0f : expf(score - row_max);
++            }
++            w[0] = keep;
++            w[1] = add;
++            sum = sum * keep + add;
++        }
++        float keep = w[0], add = w[1];
++        const unsigned *v = (const unsigned *)(p.v + (s.v + key * p.vs.row));
++        #pragma unroll
++        for (int c = 0; c < d/32; ++c) {
++            unsigned pair = fa_decode_pair(v + c*16, lane, exchange + group*16);
++            float *dst = partial + group*d + c*32 + 2*lane;
++            dst[0] = dst[0] * keep + add * tesla_half_to_float((unsigned short)pair);
++            dst[1] = dst[1] * keep + add * tesla_half_to_float((unsigned short)(pair >> 16));
++        }
++    }
++    if (!lane) {
++        maxima[group] = row_max;
++        sums[group] = sum;
++    }
++    __syncthreads();
++    // Convert each nonempty partial to the common maximum once per block.
++    if (!threadIdx.x) {
++        float top = -INFINITY;
++        for (int g = 0; g < 8; ++g) top = fmaxf(top, maxima[g]);
++        float total = 0.0f;
++        for (int g = 0; g < 8; ++g) {
++            float factor = sums[g] == 0.0f ? 0.0f : expf(maxima[g] - top);
++            maxima[g] = factor;
++            total += sums[g] * factor;
++        }
++        sums[0] = total == 0.0f ? 0.0f : 1.0f / total;
++    }
++    __syncthreads();
++    if (threadIdx.x < d) {
++        float value = 0.0f;
++        #pragma unroll
++        for (int g = 0; g < 8; ++g) value += maxima[g] * partial[g*d + threadIdx.x];
++        fa_write(p.dst + (s.dst + (iq * p.heads * d + threadIdx.x) * 4u), value * sums[0]);
++    }
++}
++
++// Map the natural output column to [64-component sector][component][lane].
++static __device__ __forceinline__ unsigned fa16_column(unsigned col) {
++    return (col & ~63u) + (col & 3u)*16 + ((col & 63u) >> 2);
++}
++
++// Issue the same paired K/V loads as the baseline. Only the packed V pair
++// crosses the reduction. Explicit sector calls keep all operands scalar.
++static __device__ __forceinline__ float fa16_dot_sector(const uint2 *k, const uint2 *v, const float *q,
++                                                         float dot, uint2 &value) {
++    unsigned k0, k1, v0, v1;
++    asm volatile("ld.global.v2.u32 {%0,%1}, [%4];\n\t"
++                 "ld.global.v2.u32 {%2,%3}, [%5];"
++                 : "=r"(k0), "=r"(k1), "=r"(v0), "=r"(v1)
++                 : "l"((uint64_t)k), "l"((uint64_t)v));
++    value.x = v0;
++    value.y = v1;
++    dot += q[0]  * tesla_half_to_float((unsigned short)k0);
++    dot += q[16] * tesla_half_to_float((unsigned short)(k0 >> 16));
++    dot += q[32] * tesla_half_to_float((unsigned short)k1);
++    dot += q[48] * tesla_half_to_float((unsigned short)(k1 >> 16));
++    return dot;
++}
++
++static __device__ __forceinline__ void fa16_update_sector(float *out, uint2 v, float keep, float add) {
++    out[0]  = out[0]  * keep + add * tesla_half_to_float((unsigned short)v.x);
++    out[16] = out[16] * keep + add * tesla_half_to_float((unsigned short)(v.x >> 16));
++    out[32] = out[32] * keep + add * tesla_half_to_float((unsigned short)v.y);
++    out[48] = out[48] * keep + add * tesla_half_to_float((unsigned short)(v.y >> 16));
++}
++
++template <int d>
++static __device__ __forceinline__ void fa16_tiled_key(const uint2 *k, const uint2 *v, volatile float *w, int lane,
++                                                     const float *query, float bias, float &top, float &sum, float *out) {
++    uint2 v0, v1;
++    float dot = fa16_dot_sector(k, v, query, 0.0f, v0);
++    if (d == 128) dot = fa16_dot_sector(k + 16, v + 16, query + 64, dot, v1);
++    float score = fa_reduce16(w, lane, dot, 0) + bias;
++    if (score == -INFINITY) return;
++    float factor = __expf(-fabsf(score - top));
++    float keep = score > top ? factor : 1.0f;
++    float add  = score > top ? 1.0f : factor;
++    top = fmaxf(top, score);
++    sum = sum * keep + add;
++    fa16_update_sector(out, v0, keep, add);
++    if (d == 128) fa16_update_sector(out + 64, v1, keep, add);
++}
++
++template <int d>
++static __device__ __forceinline__ void fa_decode_tiled_f16_shared(const tesla_fa_decode_params &dp) {
++    const tesla_fattn_params &p = dp.fa;
++    __shared__ tesla_fa_slice s;
++    __shared__ float numerators[8*d], query[d], biases[128], maxima[8], sums[8];
++    __shared__ int live[8];
++    __shared__ volatile float work[128];
++    int tid = threadIdx.x, lane = tid & 15, group = tid >> 4;
++    unsigned splits = 1u << dp.split_shift;
++    unsigned split = blockIdx.x & (splits - 1);
++    unsigned iq = blockIdx.x >> dp.split_shift;
++    volatile float *w = work + group*16;
++    if (!tid) fa_decode_slice(p, d, s);
++    __syncthreads();
++    // Transpose each 64-component sector so the four components of a lane
++    // occupy separate 16-bank rows. Reuse the same mapping in the merge.
++    if (tid < d) query[fa16_column(tid)] = p.scale * fa_read_q(p.q + (s.q + iq*p.qs.row + tid*4u));
++    float *out = numerators + group*d + lane;
++    #pragma unroll
++    for (int c = 0; c < d/16; ++c) out[c*16] = 0.0f;
++    __syncthreads();
++    float top = -INFINITY, sum = 0.0f;
++    uint64_t mask = p.mask + (s.mask + iq*p.ms.row);
++    uint64_t k = p.k + s.k, v = p.v + s.v;
++    for (unsigned window = 16*split; window < p.nk; window += 128*splits) {
++        if (p.mask) {
++            float active = fa_mask_tile(biases + group*16, mask, window + group*16*splits, p.nk, lane);
++            float any = fa_reduce16(w, lane, active, 1);
++            if (!lane) live[group] = any != 0.0f;
++            __syncthreads();
++        }
++        for (int t = 0; t < 8; ++t) {
++            unsigned first = window + t*16*splits;
++            if (first >= p.nk) break;
++            if (p.mask && !live[t]) continue;
++            #pragma unroll
++            for (int j = 0; j < 16; j += 8) {
++                unsigned key = first + j + group;
++                float bias = p.mask ? biases[t*16 + j + group] : 0.0f;
++                if (key < p.nk && bias != -INFINITY) {
++                    fa16_tiled_key<d>((const uint2 *)(k + key*p.ks.row) + lane,
++                                      (const uint2 *)(v + key*p.vs.row) + lane,
++                                      w, lane, query + lane, bias, top, sum, out);
++                }
++            }
++        }
++        if (p.mask) __syncthreads();  // all readers finished before the next mask load
++    }
++    if (!lane) {
++        maxima[group] = top;
++        sums[group] = sum;
++    }
++    __syncthreads();
++    if (tid < 16) {
++        float group_top = lane < 8 ? maxima[lane] : -INFINITY;
++        float group_sum = lane < 8 ? sums[lane] : 0.0f;
++        top = fa_reduce16(w, lane, group_top, 1);
++        float factor = group_sum == 0.0f ? 0.0f : __expf(group_top - top);
++        sum = fa_reduce16(w, lane, group_sum * factor, 0);
++        if (lane < 8) maxima[lane] = factor;
++        if (!lane) {
++            sums[0] = sum;
++            sums[1] = top;
++            sums[2] = sum == 0.0f ? 0.0f : 1.0f / sum;
++        }
++    }
++    __syncthreads();
++    if (tid < d) {
++        float value = 0.0f;
++        #pragma unroll
++        for (int g = 0; g < 8; ++g) value += maxima[g] * numerators[g*d + fa16_column(tid)];
++        if (dp.partial) {
++            unsigned record = (unsigned)blockIdx.y * gridDim.x + blockIdx.x;
++            unsigned count = (unsigned)gridDim.x * gridDim.y;
++            float *partial = (float *)dp.partial;
++            partial[record*d + tid] = value;
++            if (!tid) {
++                partial[count*d + record] = sums[1];
++                partial[count*(d+1) + record] = sums[0];
++            }
++        } else {
++            fa_write(p.dst + (s.dst + (iq*p.heads*d + tid)*4u), value * sums[2]);
++        }
++    }
++}
++
++extern "C" __global__ __launch_bounds__(64, 3) void tesla_fa_prompt128(tesla_fattn_params p) {
++    __shared__ float out[TESLA_FA_ROWS_128 * 128];
++    fa_prompt128_f16_shared(p, out);
++}
++
++extern "C" __global__ __launch_bounds__(128, 3) void tesla_fa_decode64(tesla_fattn_params p) {
++    __shared__ float q[64], partial[8*64];
++    fa_decode_f16_shared<64>(p, q, partial);
++}
++
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode128(tesla_fattn_params p) {
++    __shared__ float q[128], partial[8*128];
++    fa_decode_f16_shared<128>(p, q, partial);
++}
++
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode64_tiled(tesla_fa_decode_params p) {
++    fa_decode_tiled_f16_shared<64>(p);
++}
++
++extern "C" __global__ __launch_bounds__(128, 1) void tesla_fa_decode128_tiled(tesla_fa_decode_params p) {
++    fa_decode_tiled_f16_shared<128>(p);
++}
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+index 725e359..c307ff9 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-fattn.cu
+@@ -288,7 +288,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void tesla_fa_prompt64_r16(tesla
+     fa_prompt<64, 16, false>(p);
+ }
+ 
+-extern "C" __global__ __launch_bounds__(64, 3) void tesla_fa_prompt128(tesla_fattn_params p) {
++extern "C" __global__ __launch_bounds__(64, 3) void tesla_fa_prompt128_baseline(tesla_fattn_params p) {
+     fa_prompt<128, TESLA_FA_ROWS_128, false>(p);
+ }
+ 
+@@ -408,12 +408,12 @@ extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode32(tesla_fat
+     fa_decode<32, false>(p, q, partial);
+ }
+ 
+-extern "C" __global__ __launch_bounds__(128, 3) void tesla_fa_decode64(tesla_fattn_params p) {
++extern "C" __global__ __launch_bounds__(128, 3) void tesla_fa_decode64_baseline(tesla_fattn_params p) {
+     __shared__ float q[64], partial[8*64];
+     fa_decode<64, false>(p, q, partial);
+ }
+ 
+-extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode128(tesla_fattn_params p) {
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode128_baseline(tesla_fattn_params p) {
+     __shared__ float q[128], partial[8*128];
+     fa_decode<128, false>(p, q, partial);
+ }
+@@ -637,11 +637,11 @@ extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode32_tiled(tes
+     fa_decode_tiled<32>(p);
+ }
+ 
+-extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode64_tiled(tesla_fa_decode_params p) {
++extern "C" __global__ __launch_bounds__(128, 2) void tesla_fa_decode64_tiled_baseline(tesla_fa_decode_params p) {
+     fa_decode_tiled<64>(p);
+ }
+ 
+-extern "C" __global__ __launch_bounds__(128, 1) void tesla_fa_decode128_tiled(tesla_fa_decode_params p) {
++extern "C" __global__ __launch_bounds__(128, 1) void tesla_fa_decode128_tiled_baseline(tesla_fa_decode_params p) {
+     fa_decode_tiled<128>(p);
+ }
+ 
+@@ -675,3 +675,5 @@ extern "C" __global__ void tesla_fa_decode_merge(tesla_fa_decode_params dp) {
+     unsigned row = (blockIdx.y - h)*dp.fa.nq + blockIdx.x*dp.fa.heads + h;
+     fa_write(dp.fa.dst + (row*d + tid)*4u, value * inv);
+ }
++
++#include "tesla-fattn-f16-shared.cuh"
+diff --git a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+index 52c5561..c266f6e 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-fattn.cpp
+@@ -391,12 +391,21 @@ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op) {
+     const unsigned rows = fa_query_tile(q);
+     const bool decode = rows == 1;
+     const unsigned planes = unsigned(q->ne[2] * q->ne[3]);
++    // c129b: f16 FA with shared-memory accumulators. Card A/B (c129d): head 128 +25-36% tg64 at depth 256-512
++    // (Qwen3-0.6B), head 64 neutral to -6% (Qwen2.5-0.5B, LFM2.5-350M). Default: head 128 only.
++    // GGML_TESLA_FA16_SHARED=0: no kernel uses them; =1: heads 64 and 128.
++    static const int shared_mode = [] {
++        const char *value = std::getenv("GGML_TESLA_FA16_SHARED");
++        if (!value) return 2;
++        return std::strcmp(value, "0") == 0 ? 0 : 1;
++    }();
+     static const bool old_decode = [] {
+         const char *value = std::getenv("GGML_TESLA_FA_DECODE");
+         return value && std::strcmp(value, "old") == 0;
+     }();
+     // A half-warp reads one sector: 16 words at d=32, 16 word pairs otherwise.
+     const unsigned d = unsigned(q->ne[0]);
++    const bool shared_f16 = shared_mode == 1 || (shared_mode == 2 && d == 128);
+     // c107 (#75): measured crossover on the card (LFM2.5 pp64/128/512 at depth 0-2048): the unfused path loses
+     // up to 6% at 64 queries and wins from 256 queries, or from 128 queries once there are >= 1024 keys.
+     if (d == 64 && rows == 16 && (p.nq >= 256 || (p.nq >= 128 && p.nk >= 1024))) {
+@@ -411,6 +420,8 @@ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op) {
+         dp.fa = p;
+         const char *fast = d == 32 ? "tesla_fa_decode32_tiled" :
+                            d == 64 ? "tesla_fa_decode64_tiled" : "tesla_fa_decode128_tiled";
++        if (!shared_f16 && d != 32)
++            fast = d == 64 ? "tesla_fa_decode64_tiled_baseline" : "tesla_fa_decode128_tiled_baseline";
+         // Avoid a second launch on the first padded cache page. Supply up
+         // to 48 CTAs thereafter, retaining at least 128 padded keys/split.
+         // GGML_TESLA_FA_SPLIT_MIN: minimum padded keys per split (default 128); 0 disables split-KV.
+@@ -434,6 +445,8 @@ bool tesla_fattn_compute(tesla_backend_context &ctx, const ggml_tensor * op) {
+         case 64: kernel = decode ? "tesla_fa_decode64" : "tesla_fa_prompt64"; break;
+         default: kernel = decode ? "tesla_fa_decode128" : "tesla_fa_prompt128"; break;
+     }
++    if (!shared_f16 && d == 64 && decode) kernel = "tesla_fa_decode64_baseline";
++    if (!shared_f16 && d == 128) kernel = decode ? "tesla_fa_decode128_baseline" : "tesla_fa_prompt128_baseline";
+     return tesla::launch(kernel, (p.nq + rows - 1) / rows, planes,
+                          decode ? TESLA_FA_DECODE_THREADS : rows * 16, &p, sizeof(p));
+ }

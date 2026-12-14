@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Sat, 12 Dec 2026 23:38:52 -0600
-Subject: [PATCH 13/19] ggml-tesla: direct 2-D convolution
+Subject: [PATCH 13/20] ggml-tesla: direct 2-D convolution
 
 CONV_2D now runs on the card as a direct implicit GEMM with f16 or f32
 kernels. It needs no im2col buffer, so the largest stable-diffusion.cpp

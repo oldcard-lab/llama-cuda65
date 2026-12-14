@@ -200,4 +200,6 @@ kernel use 8 query rows per block; `GGML_TESLA_FA_TRACE=1` prints the plan chose
 direct only for stride 1 with output channels a multiple of 64 on 16x16-tiled planes, under 8 input channels, and
 the RGB output conv of a large image).
 `GGML_TESLA_SGEMM=0` keeps float matrix multiplies and the convolution GEMM route on the older GEMM (p105 speed).
+`GGML_TESLA_FA16_SHARED=0` keeps the f16 flash-attention kernels that spill to local memory (p106 speed); `=1` also uses
+the new ones for head size 64 (default: head 128 only, where they are 24-36% faster at depth).
 `GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.

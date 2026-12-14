@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Sun, 13 Dec 2026 06:10:39 -0600
-Subject: [PATCH 16/19] ggml-tesla: object detection ops (depthwise
+Subject: [PATCH 16/20] ggml-tesla: object detection ops (depthwise
  convolution, pooling, sigmoid, broadcast add)
 
 Depthwise 2-D convolution, max/average pooling and SIGMOID now run on the
