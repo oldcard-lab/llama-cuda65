@@ -197,8 +197,9 @@ Each new kernel has an off switch that restores the previous path, for bisecting
 kernel use 8 query rows per block; `GGML_TESLA_FA_TRACE=1` prints the plan chosen for each unfused attention op.
 `GGML_TESLA_Q8_K640=0` restores the previous Q8_0 decode kernel at K = 640.
 `GGML_TESLA_CONV2D=gemm` / `=direct` forces one CONV_2D route for every convolution (default: chosen per shape;
-direct only for stride 1 with output channels a multiple of 64 on 16x16-tiled planes, under 8 input channels, and
-the RGB output conv of a large image).
+direct for under 8 input channels, kernels other than 1x1 and 3x3, stride above 2, dilation, and the RGB output
+conv of a large image; with `GGML_TESLA_SGEMM=0` also stride-1 convolutions with output channels a multiple of 64
+on 16x16-tiled planes).
 `GGML_TESLA_SGEMM=0` keeps float matrix multiplies and the convolution GEMM route on the older GEMM (p105 speed).
 `GGML_TESLA_FA16_SHARED=0` keeps the f16 flash-attention kernels that spill to local memory (p106 speed); `=1` also uses
 the new ones for head size 64 (default: head 128 only, where they are 24-36% faster at depth).
@@ -206,4 +207,6 @@ the new ones for head size 64 (default: head 128 only, where they are 24-36% fas
 (p107 speed).
 `GGML_TESLA_CONV_OCPAD=0` keeps output channels beyond the last multiple of 32 on the older GEMM (p108 speed).
 `GGML_TESLA_POOL=old` uses the previous POOL_2D kernel for large max-pool windows (p109 speed).
+`GGML_TESLA_CONV_MPAD=0` keeps convolution position remainders on the older GEMM (p110 speed).
+`GGML_TESLA_PROFILE=4` adds a per-launch table (kernel, calls, ms, SGEMM GFLOP/s) after the per-op table.
 `GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.

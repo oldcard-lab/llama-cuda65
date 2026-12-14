@@ -87,6 +87,8 @@ is why even a few layers on the card help.
 | Convolutions with 28/56/88 input channels on the fast SGEMM tile (padded reduction) | SCRFD face detection 1473 -> 1025 ms per image, same outputs |
 | Convolution output channels padded to the fast SGEMM tile | SCRFD face detection 1025 -> 857 ms per image (1473 ms before p108), same outputs |
 | Large max-pool windows from shared memory | YOLOX-S detection 734 -> 702 ms per frame, same outputs |
+| Convolution positions padded to the SGEMM tile when it pays | ArcFace face recognition 351 -> 333 ms per face, same outputs |
+| SSE2 Q8_0 dot for host CPUs without SSSE3 (ggml-cpu) | Qwen generation +1.6-3.5% (output projection on the CPU), same text |
 
 ## What did not work (kept for reference)
 

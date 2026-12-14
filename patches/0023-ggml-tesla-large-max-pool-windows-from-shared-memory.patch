@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Mon, 14 Dec 2026 06:03:39 -0600
-Subject: [PATCH 23/23] ggml-tesla: large max-pool windows from shared memory
+Subject: [PATCH 23/24] ggml-tesla: large max-pool windows from shared memory
 
 The max POOL_2D kernel read every window element from device memory for every
 output. Large max windows now load the input tile into shared memory once,
