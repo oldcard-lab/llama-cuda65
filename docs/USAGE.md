@@ -205,4 +205,5 @@ the new ones for head size 64 (default: head 128 only, where they are 24-36% fas
 `GGML_TESLA_CONV_KPAD=0` runs convolutions whose reduction length is not a multiple of 16 on the older GEMM
 (p107 speed).
 `GGML_TESLA_CONV_OCPAD=0` keeps output channels beyond the last multiple of 32 on the older GEMM (p108 speed).
+`GGML_TESLA_POOL=old` uses the previous POOL_2D kernel for large max-pool windows (p109 speed).
 `GGML_TESLA_PROFILE=1` prints a per-op timing table at exit.

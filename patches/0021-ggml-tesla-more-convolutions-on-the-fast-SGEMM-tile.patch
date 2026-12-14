@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: oldcard-lab <oldcard-lab@localhost>
 Date: Mon, 14 Dec 2026 01:40:02 -0600
-Subject: [PATCH 21/22] ggml-tesla: more convolutions on the fast SGEMM tile
+Subject: [PATCH 21/23] ggml-tesla: more convolutions on the fast SGEMM tile
 
 The im2col convolution route used the fast 64x32 SGEMM tile only when the
 reduction length (kernel size x input channels) was a multiple of 16. It is

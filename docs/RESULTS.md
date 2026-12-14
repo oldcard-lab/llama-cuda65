@@ -86,6 +86,7 @@ is why even a few layers on the card help.
 | f16 flash attention without local memory (head 128) | Qwen3-0.6B generation at 256 / 512 tokens of context 10.3 -> 12.8 / 8.7 -> 11.9 t/s (+24% / +36%), same outputs |
 | Convolutions with 28/56/88 input channels on the fast SGEMM tile (padded reduction) | SCRFD face detection 1473 -> 1025 ms per image, same outputs |
 | Convolution output channels padded to the fast SGEMM tile | SCRFD face detection 1025 -> 857 ms per image (1473 ms before p108), same outputs |
+| Large max-pool windows from shared memory | YOLOX-S detection 734 -> 702 ms per frame, same outputs |
 
 ## What did not work (kept for reference)
 

@@ -1,0 +1,553 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: oldcard-lab <oldcard-lab@localhost>
+Date: Mon, 14 Dec 2026 06:03:39 -0600
+Subject: [PATCH 23/23] ggml-tesla: large max-pool windows from shared memory
+
+The max POOL_2D kernel read every window element from device memory for every
+output. Large max windows now load the input tile into shared memory once,
+with a specialization for the SPP pools of YOLO-style detectors. Results are
+bit-identical. On the GeForce 9600 GT: YOLOX-S detection 734 -> 702 ms per
+frame with the same output. GGML_TESLA_POOL=old restores the previous kernel.
+---
+ ggml/src/ggml-tesla/tesla-abi-image.h      |   4 +
+ ggml/src/ggml-tesla/tesla-kernels-image.cu |  36 +---
+ ggml/src/ggml-tesla/tesla-ops-image.cpp    |  18 +-
+ ggml/src/ggml-tesla/tesla-pool-plan.h      |  28 +++
+ ggml/src/ggml-tesla/tesla-pool-tile.cuh    | 203 +++++++++++++++++++++
+ ggml/src/ggml-tesla/test/pool2d-tiles.ops  |   8 +
+ ggml/src/ggml-tesla/test/test_pool2d.cpp   | 163 +++++++++++++++++
+ 7 files changed, 421 insertions(+), 39 deletions(-)
+ create mode 100644 ggml/src/ggml-tesla/tesla-pool-plan.h
+ create mode 100644 ggml/src/ggml-tesla/tesla-pool-tile.cuh
+ create mode 100644 ggml/src/ggml-tesla/test/pool2d-tiles.ops
+ create mode 100644 ggml/src/ggml-tesla/test/test_pool2d.cpp
+
+diff --git a/ggml/src/ggml-tesla/tesla-abi-image.h b/ggml/src/ggml-tesla/tesla-abi-image.h
+index cf9cf87..e90269d 100644
+--- a/ggml/src/ggml-tesla/tesla-abi-image.h
++++ b/ggml/src/ggml-tesla/tesla-abi-image.h
+@@ -5,6 +5,10 @@
+ 
+ #define TESLA_IMAGE_THREADS 128u
+ 
++// One CTA covers an entire YOLOX SPP plane, or a tile of a larger plane.
++#define TESLA_POOL_TILE_W(sx) ((sx) == 1 ? 32 : 16)
++#define TESLA_POOL_TILE_H(sy) ((sy) == 1 ? 20 : 8)
++
+ // One half-warp along a spatial or patch axis on sm_11.
+ #define TESLA_IM2COL_TILE 16
+ #define TESLA_IM2COL_THREADS 64
+diff --git a/ggml/src/ggml-tesla/tesla-kernels-image.cu b/ggml/src/ggml-tesla/tesla-kernels-image.cu
+index 34f0066..e26dac8 100644
+--- a/ggml/src/ggml-tesla/tesla-kernels-image.cu
++++ b/ggml/src/ggml-tesla/tesla-kernels-image.cu
+@@ -3,41 +3,7 @@
+ #include "tesla-f32-to-f16.cuh"
+ #include <float.h>
+ 
+-// sm_11 float comparisons flush subnormals. Compare integer keys so MAX
+-// preserves their bits and std::max(sample, acc)'s first operand on ties or NaNs.
+-static __device__ __forceinline__ float tesla_pool_max(float sample, float acc) {
+-    const int a = __float_as_int(sample), b = __float_as_int(acc);
+-    const int ma = a & 0x7fffffff, mb = b & 0x7fffffff;
+-    if (ma > 0x7f800000 || mb > 0x7f800000) return sample;
+-    return (a < 0 ? -ma : ma) < (b < 0 ? -mb : mb) ? acc : sample;
+-}
+-
+-template<bool Average>
+-static __device__ __forceinline__ void tesla_pool2d_f32(const tesla_pool2d_params &p) {
+-    const unsigned block = (unsigned)blockIdx.y * gridDim.x + blockIdx.x;
+-    const unsigned i = block * TESLA_IMAGE_THREADS + threadIdx.x;
+-    if (i >= p.count) return;
+-    const int row = (int)i / p.ow;
+-    const int x0 = ((int)i % p.ow) * p.sx - p.px;
+-    const int y0 = (row % p.oh) * p.sy - p.py;
+-    const int xe = min(p.iw, x0 + p.kw), ye = min(p.ih, y0 + p.kh);
+-    const float *plane = (const float *)p.src + (row / p.oh) * (p.iw * p.ih);
+-    float acc = Average ? 0.0f : -FLT_MAX;
+-    for (int y = max(0, y0); y < ye; ++y) {
+-        for (int x = max(0, x0); x < xe; ++x) {
+-            const float sample = plane[y * p.iw + x];
+-            acc = Average ? acc + sample : tesla_pool_max(sample, acc);
+-        }
+-    }
+-    ((float *)p.dst)[i] = Average ? acc / (p.kw * p.kh) : acc;
+-}
+-
+-extern "C" __global__ __launch_bounds__(TESLA_IMAGE_THREADS) void tesla_pool2d_max_f32(tesla_pool2d_params p) {
+-    tesla_pool2d_f32<false>(p);
+-}
+-extern "C" __global__ __launch_bounds__(TESLA_IMAGE_THREADS) void tesla_pool2d_avg_f32(tesla_pool2d_params p) {
+-    tesla_pool2d_f32<true>(p);
+-}
++#include "tesla-pool-tile.cuh"
+ 
+ static __device__ __forceinline__ void tesla_image_store(float *p, float v) { *p = v; }
+ static __device__ __forceinline__ void tesla_image_store(unsigned short *p, float v) { *p = tesla_act_f32_to_f16(v); }
+diff --git a/ggml/src/ggml-tesla/tesla-ops-image.cpp b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+index 8431740..95a9ce5 100644
+--- a/ggml/src/ggml-tesla/tesla-ops-image.cpp
++++ b/ggml/src/ggml-tesla/tesla-ops-image.cpp
+@@ -2,6 +2,7 @@
+ #include "tesla-float-gemm.h"
+ #include "tesla-abi-image.h"
+ #include "tesla-conv-plan.h"
++#include "tesla-pool-plan.h"
+ #include "tesla-driver.h"
+ 
+ #include <algorithm>
+@@ -524,15 +525,24 @@ bool tesla_pool2d(const ggml_tensor *op, bool launch) {
+         !pool_axis(op->ne[0], v[1], v[3], v[5]) || !pool_axis(op->ne[1], v[2], v[4], v[6]) ||
+         (int64_t)v[1] * v[2] > INT_MAX) return false;
+     const char *kernel = v[0] == GGML_OP_POOL_MAX ? "tesla_pool2d_max_f32" : "tesla_pool2d_avg_f32";
+-    if (!tesla::kernel_zero_local(kernel)) return false;
+-    if (!launch) return true;
+-    if (!src->data || !op->data) return false;
+-
+     tesla_pool2d_params p = {};
+     p.src = (uintptr_t)src->data; p.dst = (uintptr_t)op->data;
+     p.iw = src->ne[0]; p.ih = src->ne[1]; p.ow = op->ne[0]; p.oh = op->ne[1];
+     p.kw = v[1]; p.kh = v[2]; p.sx = v[3]; p.sy = v[4]; p.px = v[5]; p.py = v[6];
+     p.count = ggml_nelements(op);
++    const char *mode = std::getenv("GGML_TESLA_POOL");
++    if (v[0] == GGML_OP_POOL_MAX && !(mode && std::strcmp(mode, "old") == 0)) {
++        const auto plan = tesla_plan_pool(p, unsigned(src->ne[2] * src->ne[3]));
++        const char *tiled = plan.spp20 ? "tesla_pool2d_max_spp20_f32" : "tesla_pool2d_max_tile_f32";
++        if (plan.tiles && tesla::kernel_zero_local(tiled)) {
++            if (!launch) return true;
++            return src->data && op->data && tesla::launch(tiled, plan.tiles, plan.planes,
++                    TESLA_IMAGE_THREADS, &p, sizeof(p), plan.shared_bytes);
++        }
++    }
++    if (!tesla::kernel_zero_local(kernel)) return false;
++    if (!launch) return true;
++    if (!src->data || !op->data) return false;
+     const unsigned blocks = 1 + (p.count - 1) / TESLA_IMAGE_THREADS;
+     const unsigned gx = std::min(65535u, blocks);
+     return tesla::launch(kernel, gx, 1 + (blocks - 1) / gx, TESLA_IMAGE_THREADS, &p, sizeof(p));
+diff --git a/ggml/src/ggml-tesla/tesla-pool-plan.h b/ggml/src/ggml-tesla/tesla-pool-plan.h
+new file mode 100644
+index 0000000..934bdd3
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-pool-plan.h
+@@ -0,0 +1,28 @@
++#ifndef TESLA_POOL_PLAN_H
++#define TESLA_POOL_PLAN_H
++
++#include "tesla-abi-image.h"
++#include <algorithm>
++
++struct tesla_pool_plan {
++    unsigned tiles, planes, shared_bytes;
++    bool spp20;
++};
++
++// Store horizontal maxima immediately after the input patch in dynamic shared
++// memory. Leave room for the sm_11 launch and parameter header.
++static inline tesla_pool_plan tesla_plan_pool(const tesla_pool2d_params &p, unsigned planes) {
++    if (std::max(p.kw, p.kh) < 3 || planes > 65535) return {};
++    if (p.iw == 20 && p.ih == 20 && p.ow == 20 && p.oh == 20 &&
++        p.sx == 1 && p.sy == 1 && p.kw == p.kh && (p.kw == 5 || p.kw == 9 || p.kw == 13) &&
++        p.px == p.kw/2 && p.py == p.px) return {1, planes, 0, true};
++    const int w = std::min(p.ow, TESLA_POOL_TILE_W(p.sx));
++    const int h = std::min(p.oh, TESLA_POOL_TILE_H(p.sy));
++    const int64_t tiles = int64_t(1 + (p.ow-1)/w) * (1 + (p.oh-1)/h);
++    const int64_t iw = std::min<int64_t>(p.iw, int64_t(w-1)*p.sx + p.kw);
++    const int64_t ih = std::min<int64_t>(p.ih, int64_t(h-1)*p.sy + p.kh);
++    const int64_t bytes = (iw + w)*ih*sizeof(int32_t);
++    if (tiles > 65535 || bytes > 16384 - 256) return {};
++    return {unsigned(tiles), planes, unsigned(bytes), false};
++}
++#endif
+diff --git a/ggml/src/ggml-tesla/tesla-pool-tile.cuh b/ggml/src/ggml-tesla/tesla-pool-tile.cuh
+new file mode 100644
+index 0000000..fd1e910
+--- /dev/null
++++ b/ggml/src/ggml-tesla/tesla-pool-tile.cuh
+@@ -0,0 +1,203 @@
++// Included by the CUDA entry and the device-independent phase replay.
++// sm_11 float comparisons flush subnormals. Compare integer keys so MAX
++// preserves their bits and std::max(sample, acc)'s first operand on ties or NaNs.
++static __device__ __forceinline__ float tesla_pool_max(float sample, float acc) {
++    const int a = __float_as_int(sample), b = __float_as_int(acc);
++    const int ma = a & 0x7fffffff, mb = b & 0x7fffffff;
++    if (ma > 0x7f800000 || mb > 0x7f800000) return sample;
++    return (a < 0 ? -ma : ma) < (b < 0 ? -mb : mb) ? acc : sample;
++}
++
++template<bool Average>
++static __device__ __forceinline__ void tesla_pool2d_f32(const tesla_pool2d_params &p) {
++    const unsigned block = (unsigned)blockIdx.y * gridDim.x + blockIdx.x;
++    const unsigned i = block * TESLA_IMAGE_THREADS + threadIdx.x;
++    if (i >= p.count) return;
++    const int row = (int)i / p.ow;
++    const int x0 = ((int)i % p.ow) * p.sx - p.px;
++    const int y0 = (row % p.oh) * p.sy - p.py;
++    const int xe = min(p.iw, x0 + p.kw), ye = min(p.ih, y0 + p.kh);
++    const float *plane = (const float *)p.src + (row / p.oh) * (p.iw * p.ih);
++    float acc = Average ? 0.0f : -FLT_MAX;
++    for (int y = max(0, y0); y < ye; ++y) {
++        for (int x = max(0, x0); x < xe; ++x) {
++            const float sample = plane[y * p.iw + x];
++            acc = Average ? acc + sample : tesla_pool_max(sample, acc);
++        }
++    }
++    ((float *)p.dst)[i] = Average ? acc / (p.kw * p.kh) : acc;
++}
++
++extern "C" __global__ __launch_bounds__(TESLA_IMAGE_THREADS) void tesla_pool2d_max_f32(tesla_pool2d_params p) {
++    tesla_pool2d_f32<false>(p);
++}
++extern "C" __global__ __launch_bounds__(TESLA_IMAGE_THREADS) void tesla_pool2d_avg_f32(tesla_pool2d_params p) {
++    tesla_pool2d_f32<true>(p);
++}
++
++struct tesla_pool_tile {
++    int ox, oy, ow, oh; // actual output tile
++    int ix, iy, iw, ih; // clipped input patch
++};
++
++static __device__ __forceinline__ tesla_pool_tile tesla_pool_bounds(const tesla_pool2d_params &p, int block) {
++    const int w = TESLA_POOL_TILE_W(p.sx), h = TESLA_POOL_TILE_H(p.sy);
++    const int nx = 1 + (p.ow - 1)/w;
++    tesla_pool_tile t;
++    t.ox = (block % nx)*w;
++    t.oy = (block / nx)*h;
++    t.ow = min(w, p.ow - t.ox);
++    t.oh = min(h, p.oh - t.oy);
++    t.ix = min(p.iw, max(0, t.ox*p.sx - p.px));
++    t.iy = min(p.ih, max(0, t.oy*p.sy - p.py));
++    t.iw = max(0, min(p.iw, (t.ox + t.ow - 1)*p.sx - p.px + p.kw) - t.ix);
++    t.ih = max(0, min(p.ih, (t.oy + t.oh - 1)*p.sy - p.py + p.kh) - t.iy);
++    return t;
++}
++
++// Reversible signed integer ordering for f32, including subnormals on sm_11.
++// NaNs and negative zero mark only their participating windows for ordered
++// replay. Their scalar semantics depend on the sequence of samples.
++static __device__ __forceinline__ int tesla_pool_key(int bits) {
++    if ((bits & 0x7fffffff) > 0x7f800000 || (unsigned)bits == 0x80000000u) return 0x7fffffff;
++    return bits ^ ((bits >> 31) & 0x7fffffff);
++}
++
++static __device__ __forceinline__ void tesla_pool_load(const tesla_pool2d_params &p, const tesla_pool_tile &t,
++                                                       const float *plane, int *patch, int tid) {
++    if (!t.iw || !t.ih) return;
++    const float *src = plane + t.iy*p.iw + t.ix;
++    if (t.iw == p.iw) {
++        // Whole rows (including SPP) form one contiguous, sector-aligned stream.
++        for (int i = tesla_sector_start(src, tid); i < t.iw*t.ih; i += TESLA_IMAGE_THREADS) {
++            if (i >= 0) patch[i] = tesla_pool_key(__float_as_int(src[i]));
++        }
++    } else {
++        for (int y = tid/16; y < t.ih; y += TESLA_IMAGE_THREADS/16) {
++            const float *row = src + y*p.iw;
++            for (int x = tesla_sector_start(row, tid%16); x < t.iw; x += 16) {
++                if (x >= 0) patch[y*t.iw + x] = tesla_pool_key(__float_as_int(row[x]));
++            }
++        }
++    }
++}
++
++static __device__ __forceinline__ void tesla_pool_rows(const tesla_pool2d_params &p, const tesla_pool_tile &t,
++                                                       const int *patch, int *rows, int tid) {
++    for (int i = tid; i < t.ow*t.ih; i += TESLA_IMAGE_THREADS) {
++        const int y = i/t.ow, x = i%t.ow;
++        const int start = (t.ox + x)*p.sx - p.px;
++        int key = tesla_pool_key(__float_as_int(-FLT_MAX));
++        for (int j = max(start, t.ix) - t.ix; j < min(start + p.kw, t.ix + t.iw) - t.ix; ++j) {
++            key = max(key, patch[y*t.iw + j]);
++        }
++        rows[i] = key;
++    }
++}
++
++static __device__ __forceinline__ float tesla_pool_result(int key, const float *plane, int iw, int ih,
++                                                          int x0, int y0, int kw, int kh) {
++    if (key != 0x7fffffff) return __int_as_float(key ^ ((key >> 31) & 0x7fffffff));
++    float acc = -FLT_MAX;
++    for (int y = max(0, y0); y < min(ih, y0 + kh); ++y) {
++        for (int x = max(0, x0); x < min(iw, x0 + kw); ++x) {
++            acc = tesla_pool_max(plane[y*iw + x], acc);
++        }
++    }
++    return acc;
++}
++
++static __device__ __forceinline__ void tesla_pool_store(const tesla_pool2d_params &p, const tesla_pool_tile &t,
++                                                        const float *plane, float *out, const int *rows, int tid) {
++    for (int i = tid; i < t.ow*t.oh; i += TESLA_IMAGE_THREADS) {
++        const int x = i%t.ow, y = i/t.ow;
++        const int y0 = (t.oy + y)*p.sy - p.py;
++        int key = tesla_pool_key(__float_as_int(-FLT_MAX));
++        for (int j = max(y0, t.iy) - t.iy; j < min(y0 + p.kh, t.iy + t.ih) - t.iy; ++j) {
++            key = max(key, rows[j*t.ow + x]);
++        }
++        out[(t.oy + y)*p.ow + t.ox + x] = tesla_pool_result(key, plane, p.iw, p.ih,
++                (t.ox + x)*p.sx - p.px, y0, p.kw, p.kh);
++    }
++}
++
++extern "C" __global__ __launch_bounds__(TESLA_IMAGE_THREADS) void tesla_pool2d_max_tile_f32(tesla_pool2d_params p) {
++    extern __shared__ int pool_shared[];
++    const tesla_pool_tile t = tesla_pool_bounds(p, blockIdx.x);
++    const float *plane = (const float *)p.src + blockIdx.y*(p.iw*p.ih);
++    float *out = (float *)p.dst + blockIdx.y*(p.ow*p.oh);
++    int *rows = pool_shared + t.iw*t.ih;
++    tesla_pool_load(p, t, plane, pool_shared, threadIdx.x);
++    __syncthreads();
++    tesla_pool_rows(p, t, pool_shared, rows, threadIdx.x);
++    __syncthreads();
++    tesla_pool_store(p, t, plane, out, rows, threadIdx.x);
++}
++
++// SPP uses a six-element halo on each side of the active axis. The row
++// pass reads a 20x32 patch; the column pass reads a 32x20 row-max array.
++static __device__ __forceinline__ int tesla_spp_padded_index(unsigned short i) {
++    // For i = 20*y+x < 400, 205*i = 4096*y + 4*y + 205*x, with remainder < 4096.
++    // This avoids Open64's full-width multiply-high sequence for division by 20.
++    const unsigned row = (205u*i) >> 12;
++    return i + 12*row;
++}
++
++static __device__ __forceinline__ void tesla_spp_load(const float *plane, int *patch, int *rows, int tid) {
++    const int pad = tesla_pool_key(__float_as_int(-FLT_MAX));
++    for (int i = tesla_sector_start(plane, tid); i < 400; i += TESLA_IMAGE_THREADS) {
++        if (i < 0) continue;
++        const int at = tesla_spp_padded_index(i);
++        patch[at + 6] = tesla_pool_key(__float_as_int(plane[i]));
++        if ((at & 31) < 6) {
++            patch[at] = pad;
++            patch[at + 26] = pad;
++        }
++        if (i < 120) {
++            rows[i] = pad;
++            rows[26*20 + i] = pad;
++        }
++    }
++}
++
++template<int Step>
++static __device__ __forceinline__ int tesla_spp_max(const int *center, int k) {
++    int key = tesla_pool_key(__float_as_int(-FLT_MAX));
++#pragma unroll
++    for (int j = -2; j <= 2; ++j) key = max(key, center[j*Step]);
++    if (k >= 9) {
++#pragma unroll
++        for (int j = 3; j <= 4; ++j) key = max(key, max(center[-j*Step], center[j*Step]));
++    }
++    if (k == 13) {
++#pragma unroll
++        for (int j = 5; j <= 6; ++j) key = max(key, max(center[-j*Step], center[j*Step]));
++    }
++    return key;
++}
++
++static __device__ __forceinline__ void tesla_spp_rows(int k, const int *patch, int *rows, unsigned tid) {
++    for (unsigned i = tid; i < 400; i += TESLA_IMAGE_THREADS) {
++        rows[6*20 + i] = tesla_spp_max<1>(patch + tesla_spp_padded_index(i) + 6, k);
++    }
++}
++
++static __device__ __forceinline__ void tesla_spp_store(int k, const float *plane, float *out,
++                                                      const int *rows, int tid) {
++    for (int i = tesla_sector_start(out, tid); i < 400; i += TESLA_IMAGE_THREADS) {
++        if (i < 0) continue;
++        const int key = tesla_spp_max<20>(rows + 6*20 + i, k);
++        out[i] = tesla_pool_result(key, plane, 20, 20, int((unsigned)i%20)-k/2, int((unsigned)i/20)-k/2, k, k);
++    }
++}
++
++extern "C" __global__ __launch_bounds__(TESLA_IMAGE_THREADS) void tesla_pool2d_max_spp20_f32(tesla_pool2d_params p) {
++    __shared__ int patch[20*32], rows[32*20];
++    const float *plane = (const float *)p.src + blockIdx.y*400;
++    float *out = (float *)p.dst + blockIdx.y*400;
++    tesla_spp_load(plane, patch, rows, threadIdx.x);
++    __syncthreads();
++    tesla_spp_rows(p.kw, patch, rows, threadIdx.x);
++    __syncthreads();
++    tesla_spp_store(p.kw, plane, out, rows, threadIdx.x);
++}
+diff --git a/ggml/src/ggml-tesla/test/pool2d-tiles.ops b/ggml/src/ggml-tesla/test/pool2d-tiles.ops
+new file mode 100644
+index 0000000..b5af43a
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/pool2d-tiles.ops
+@@ -0,0 +1,8 @@
++58 0 20 20 512 1 7 0 5 5 1 1 2 2 1 0 20 20 512 1 4 80 1600 819200 spp5
++58 0 20 20 512 1 7 0 9 9 1 1 4 4 1 0 20 20 512 1 4 80 1600 819200 spp9
++58 0 20 20 512 1 7 0 13 13 1 1 6 6 1 0 20 20 512 1 4 80 1600 819200 spp13
++58 0 25 29 3 2 7 0 13 9 3 2 6 4 1 0 73 57 3 2 4 292 16644 49932 rect_s3_s2
++58 0 160 160 56 1 7 0 2 2 2 2 0 0 1 0 320 320 56 1 4 1280 409600 22937600 scrfd_max
++58 0 80 80 56 1 7 1 2 2 2 2 0 0 1 0 160 160 56 1 4 640 102400 5734400 scrfd_avg_160
++58 0 40 40 88 1 7 1 2 2 2 2 0 0 1 0 80 80 88 1 4 320 25600 2252800 scrfd_avg_80
++58 0 20 20 88 1 7 1 2 2 2 2 0 0 1 0 40 40 88 1 4 160 6400 563200 scrfd_avg_40
+diff --git a/ggml/src/ggml-tesla/test/test_pool2d.cpp b/ggml/src/ggml-tesla/test/test_pool2d.cpp
+new file mode 100644
+index 0000000..3ca84ee
+--- /dev/null
++++ b/ggml/src/ggml-tesla/test/test_pool2d.cpp
+@@ -0,0 +1,163 @@
++// c++ -std=c++11 -O2 -fno-fast-math test/test_pool2d.cpp -o test_pool2d
++#include "../tesla-pool-plan.h"
++#include <cfloat>
++#include <climits>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++using std::min;
++using std::max;
++#define __device__
++#define __global__
++#define __shared__
++#define __launch_bounds__(n)
++#define __forceinline__ inline
++static struct { unsigned x, y; } blockIdx, threadIdx, gridDim;
++static int __float_as_int(float x) { int i; std::memcpy(&i, &x, 4); return i; }
++static float __int_as_float(int i) { float x; std::memcpy(&x, &i, 4); return x; }
++static int tesla_sector_start(const void *p, int lane) { return lane - int((uintptr_t(p)/4) % 16); }
++// The replay below executes a complete phase for all 128 threads at each barrier.
++static void __syncthreads() {}
++int pool_shared[4096];
++#include "../tesla-pool-tile.cuh"
++
++enum dataset { finite, mixed, neg_inf, zeros, denormals, nan_reset };
++static float sample(unsigned i, dataset data) {
++    const uint32_t special[] = {0x7fc00031, 0xff800000, 0x80000000, 0, 1, 0x80000001,
++                                0x7f800000, 0xffc00012, 0xff7fffff, 0x7f800055};
++    switch (data) {
++        case neg_inf:   return __int_as_float(0xff800000u);
++        case zeros:     return __int_as_float((i & 1) << 31);
++        case denormals: return __int_as_float((i * 41 % 999) | ((i & 1) << 31));
++        case nan_reset: return __int_as_float(special[i%2]); // NaN followed by -inf
++        case mixed:     if ((i % 17) < 10) return __int_as_float(special[i%17]);
++                        break;
++        case finite:    break;
++    }
++    return (int((i*2654435761u) >> 12) - (1<<19)) * 0.03125f;
++}
++
++static unsigned cases, tiled, spp, legacy;
++static uint64_t elements;
++static void require(bool condition, const char *why) {
++    if (!condition) { std::fprintf(stderr, "case %u: %s\n", cases, why); std::exit(1); }
++}
++
++static void check(int iw, int ih, int channels, int batches, int kw, int kh, int sx, int sy,
++                  int px, int py, dataset data, bool avg = false, int ow = 0, int oh = 0,
++                  bool force_old = false) {
++    ++cases;
++    if (!ow) ow = (iw + 2*px - kw)/sx + 1;
++    if (!oh) oh = (ih + 2*py - kh)/sy + 1;
++    require(ow > 0 && oh > 0, "invalid test extent");
++    const int planes = channels*batches, ip = iw*ih, op = ow*oh;
++    std::vector<float> backing(ip*planes + 16), output(op*planes + 16, __int_as_float(0x7fa0dead));
++    float *src = backing.data() + cases%16; // exercise every half-warp alignment
++    float *dst = output.data() + (cases*7)%16;
++    for (int i = 0; i < ip*planes; ++i) src[i] = sample(i, data);
++    tesla_pool2d_params p = {uintptr_t(src), uintptr_t(dst), iw, ih, ow, oh, kw, kh,
++                             sx, sy, px, py, unsigned(op*planes), 0};
++    const auto plan = tesla_plan_pool(p, planes);
++    if (plan.spp20 && !avg && !force_old) {
++        ++spp;
++        for (unsigned c = 0; c < plan.planes; ++c) {
++            int patch[20*32], rows[32*20];
++            for (unsigned tid = 0; tid < TESLA_IMAGE_THREADS; ++tid)
++                tesla_spp_load(src + c*ip, patch, rows, tid);
++            for (unsigned tid = 0; tid < TESLA_IMAGE_THREADS; ++tid)
++                tesla_spp_rows(kw, patch, rows, tid);
++            for (unsigned tid = 0; tid < TESLA_IMAGE_THREADS; ++tid)
++                tesla_spp_store(kw, src + c*ip, dst + c*op, rows, tid);
++        }
++    } else if (plan.tiles && !avg && !force_old) {
++        ++tiled;
++        std::vector<int> shared(plan.shared_bytes/sizeof(int));
++        for (unsigned c = 0; c < plan.planes; ++c) {
++            for (unsigned b = 0; b < plan.tiles; ++b) {
++                const tesla_pool_tile t = tesla_pool_bounds(p, b);
++                require((t.iw + t.ow)*t.ih <= int(shared.size()), "shared memory overrun");
++                std::fill(shared.begin(), shared.end(), 0x6badbeef);
++                int *rows = shared.data() + t.iw*t.ih;
++                for (unsigned tid = 0; tid < TESLA_IMAGE_THREADS; ++tid)
++                    tesla_pool_load(p, t, src + c*ip, shared.data(), tid);
++                for (unsigned tid = 0; tid < TESLA_IMAGE_THREADS; ++tid)
++                    tesla_pool_rows(p, t, shared.data(), rows, tid);
++                for (unsigned tid = 0; tid < TESLA_IMAGE_THREADS; ++tid)
++                    tesla_pool_store(p, t, src + c*ip, dst + c*op, rows, tid);
++            }
++        }
++    } else {
++        ++legacy;
++        const unsigned blocks = (p.count + TESLA_IMAGE_THREADS-1)/TESLA_IMAGE_THREADS;
++        gridDim.x = min(65535u, blocks);
++        for (unsigned b = 0; b < blocks; ++b) {
++            blockIdx.x = b % gridDim.x; blockIdx.y = b / gridDim.x;
++            for (threadIdx.x = 0; threadIdx.x < TESLA_IMAGE_THREADS; ++threadIdx.x) {
++                if (avg) tesla_pool2d_avg_f32(p);
++                else tesla_pool2d_max_f32(p);
++            }
++        }
++    }
++    for (int c = 0; c < planes; ++c) for (int y = 0; y < oh; ++y) for (int x = 0; x < ow; ++x) {
++        float ref = avg ? 0.0f : -FLT_MAX;
++        const int x0 = x*sx-px, y0 = y*sy-py;
++        for (int j = max(0, y0); j < min(ih, y0+kh); ++j) {
++            for (int k = max(0, x0); k < min(iw, x0+kw); ++k) {
++                const float v = src[(c*ih+j)*iw+k];
++                ref = avg ? ref + v : std::max(v, ref);
++            }
++        }
++        if (avg) ref /= kw*kh;
++        const float got = dst[(c*oh+y)*ow+x];
++        if (__float_as_int(ref) != __float_as_int(got)) {
++            std::fprintf(stderr, "%dx%d k%dx%d s%d,%d p%d,%d plane %d @%d,%d expected %08x got %08x\n",
++                         iw, ih, kw, kh, sx, sy, px, py, c, x, y, unsigned(__float_as_int(ref)), unsigned(__float_as_int(got)));
++            std::exit(1);
++        }
++    }
++    for (float *q = output.data(); q != dst; ++q) require(__float_as_int(*q) == 0x7fa0dead, "output underrun");
++    for (float *q = dst + p.count; q != output.data() + output.size(); ++q)
++        require(__float_as_int(*q) == 0x7fa0dead, "output overrun");
++    elements += p.count;
++}
++
++int main() {
++    for (int kw : {2, 3, 5, 9, 13}) for (int kh : {2, 3, 5, 9, 13}) {
++        for (int sx = 1; sx <= 3; ++sx) for (int sy = 1; sy <= 3; ++sy) {
++            for (int px = 0; px <= kw/2; ++px) for (int py = 0; py <= kh/2; ++py) {
++                const int parity = (px+py+sx+sy)%2;
++                check(18+parity, 17+parity, parity ? 1 : 3, 1, kw,kh,sx,sy,px,py, parity ? finite : mixed);
++            }
++        }
++        check(13,14,512,1, kw,kh,2,3,kw/2,kh/2, denormals);
++    }
++    for (int k : {5, 9, 13}) check(20,20,512,1, k,k,1,1,k/2,k/2, finite);
++    check(20,20,512,1, 13,13,1,1,6,6, mixed, false, 0,0,true);
++    check(320,320,56,1, 2,2,2,2,0,0, finite);
++    check(160,160,56,1, 2,2,2,2,0,0, finite,true);
++    check(80,80,88,1,   2,2,2,2,0,0, finite,true);
++    check(40,40,88,1,   2,2,2,2,0,0, finite,true);
++    for (dataset d : {neg_inf, zeros, denormals, nan_reset, mixed, finite}) {
++        for (int k : {5,9,13}) check(20,20,3,2, k,k,1,1,k/2,k/2,d);
++        check(71,47,3,2, 9,13,1,1,4,6,d);
++        check(73,57,1,2, 13,9,3,2,6,4,d);
++        check(7,5,3,1, 5,3,2,2,8,7,d, false,13,12); // empty on every side
++        check(20,17,1,1, 5,9,3,2,1,2,d, false,7,8); // supplied ceil extents
++    }
++    check(3,3,1,1, 3,3,INT_MAX-3,INT_MAX-3,INT_MAX,INT_MAX,mixed,false,2,2);
++    check(259,5,3,2, 128,3,64,2,64,1,mixed);
++    check(193,2,1,1, 128,1,128,1,128,2,neg_inf);
++    check(131,131,1,1, 65,65,1,1,32,32,finite); // scratch cap, scalar
++    tesla_pool2d_params p = {};
++    p.iw = p.ow = 65535*32; p.ih = p.oh = p.sx = p.sy = 1; p.kw = 3; p.kh = 1;
++    require(tesla_plan_pool(p,1).tiles == 65535, "last legal grid");
++    ++p.ow;
++    require(!tesla_plan_pool(p,1).tiles, "spatial grid overflow");
++    p.ow = 1;
++    require(!tesla_plan_pool(p,65536).tiles, "plane grid overflow");
++    require(spp >= 21, "SPP specialization coverage");
++    std::printf("%u cases (%u SPP, %u general tiled, %u scalar), %llu outputs bit-identical\n",
++                cases, spp, tiled, legacy, (unsigned long long)elements);
++}
